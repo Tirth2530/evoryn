@@ -30,7 +30,7 @@ from uagents_core.contrib.protocols.chat.cards import (
 )
 from uagents_core.contrib.protocols.payment import CancelPayment, CommitPayment, CompletePayment, Funds, RequestPayment
 
-from .. import cards, config, grants, intents, llm, memory, store
+from .. import cards, config, grants, intents, llm, memory, sanitize, store
 from ..base import AgentSpec, EvoAgent, WorkContext, WorkOutput, text_msg
 from ..contracts import JobStatus, OutcomeContract, TaskStatus, dumps, loads, new_id
 from ..outcome import judge
@@ -52,7 +52,14 @@ Rules:
 - Never invent phone numbers, emails, prices, policy numbers or confirmation codes. If an action needs one the user did
   not give, add it to missing_info (name, label, kind: text|email|number) and reference it in inputs as "{{name}}".
 - If the user pasted a document (policy, bill, lease, itinerary, quote), pass it as inputs.text = "{{USER_DOC}}".
-- Every step that contacts the outside world must state external_action with the exact destination and be listed in approvals_required.
+- Every step that contacts the outside world (sends, books, calls, pays, files) must state external_action as one short plain
+  sentence with the exact destination, and be listed in approvals_required. Reading or searching public information is NOT an
+  outside action: leave external_action null for it. Never put {{placeholders}} in external_action or approvals_required.
+- Booking steps (skill "booker"): bookings go through the connected booking integration, so never ask for a booking link.
+  Use exactly these inputs: business (the business the user named, or ""), service, name, email, after, before.
+  after/before are ISO 8601 with the user's UTC offset bounding the window they asked for (e.g. "Sunday 12 to 5 pm" in
+  California -> "2026-12-06T12:00:00-08:00" and "2026-12-06T17:00:00-08:00"). If name or email is missing, the
+  missing_info names must be exactly "name" and "email".
 - Steps run in parallel unless depends_on says otherwise. 2 to 8 steps.
 - Give each step "criteria": machine checkable conditions on that step's output data, e.g.
   {"type":"count","path":"places","op":">=","value":3} or {"type":"number","path":"band.typical_usd","op":">","value":0}.
@@ -481,14 +488,33 @@ class EvorynCore(EvoAgent):
         store.set_session(sender, sess)
         booking_note = ""
         for d in drafts:
+            who = " ".join(x for x in (d.get("attendee_name"), f"<{d['attendee']}>" if d.get("attendee") else "") if x) or "(email needed)"
             booking_note += (f"\n\n**Booking terms you're approving:** {d['service'] or 'appointment'} at **{d['provider_name']}**, for "
-                             f"{d['attendee'] or '(email needed)'}, between {d['window_start']} and {d['window_end']}.")
+                             f"{who}, {intents.describe_window(d)}.")
             if intents.needs_substitution(d):
                 booking_note += (f"\n⚠️ **{d['requested_business']}** isn't connected to any booking system I can use. Approving this contract does "
                                  f"NOT book anywhere else. Reply **book demo instead** to separately approve booking with {d['provider_name']}; "
                                  f"otherwise the booking step stops without booking.")
+        details = sess.get("details") or {}
+        tidy = lambda t: re.sub(r"\{\{\w+\}\}", "(not given)", _sub(t or "", details))
+        attendees = {d["attendee"] for d in drafts if d.get("attendee")}
+        actions = []
+        for a in contract.approvals_required:
+            a = tidy(a)
+            if a.startswith("Contact booking:") or sanitize.read_only(a) or "(not given)" in a:
+                continue  # the booking terms above already show the provider; reading public pages needs no OK
+            t = a[len("Contact "):] if a.startswith("Contact ") else ""
+            actions.append(f"Send the booking confirmation to {t}" if t in attendees else a)
+        if drafts and not any(a.lower().startswith(("book", "submit", "schedule", "reserve")) for a in actions):
+            actions.insert(0, f"Book with {drafts[0]['provider_name']} inside the window shown")
+        contract = contract.model_copy(update={"outcome": tidy(contract.outcome), "approvals_required": list(dict.fromkeys(actions))})
         crew = self._crew(contract)
-        steps = "\n".join(f"{i}. **{c['name']}**: {s.goal}" + (f"  _(needs your OK: {s.external_action})_" if s.external_action else "")
+        def ext(s):
+            a = tidy(s.external_action)
+            if drafts and ((s.skill or "") == "booker" or s.capability in {"booking", "scheduling"}):
+                return f"book with {drafts[0]['provider_name']} in the window below"
+            return a if "(not given)" not in a else ""
+        steps = "\n".join(f"{i}. **{c['name']}**: {tidy(s.goal)}" + (f"  _(needs your OK: {ext(s)})_" if s.external_action and ext(s) else "")
                           + (f"  ✓ {len(s.criteria)} check(s)" if s.criteria else "")
                           for i, (s, c) in enumerate(zip(contract.plan, crew), 1))
         note = ""
@@ -505,7 +531,10 @@ class EvorynCore(EvoAgent):
     async def _details_from_text(self, ctx: Context, sender: str, text: str, sess: dict):
         job = store.get_job(sess["job_id"])
         fields = job["contract"].get("missing_info", [])
-        got = await llm.json_call("Map the user's reply to the requested fields. null if not given.",
+        got = await llm.json_call("Map the user's reply to the requested fields. Use null if a field isn't given. Only fill a "
+                                  "field with a value of the right kind (a URL for a link, an email address for an email, a "
+                                  "name for a name). If the user says something doesn't exist or isn't available, use null "
+                                  "for it; never put a sentence where a value belongs.",
                                   f"Fields: {json.dumps(fields)}\nReply: {text}") if llm.available() else {}
         await self._on_selection(ctx, sender, {"action": "details", "job_id": sess["job_id"], **(got or {})}, sess)
 

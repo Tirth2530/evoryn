@@ -38,20 +38,58 @@ def provider_matches(requested: str, provider_name: str) -> bool:
     return not r or r in (provider_name or "").lower()
 
 
+_EMAIL = __import__("re").compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")
+
+
+def _pick(d: dict, *names: str) -> str:
+    """First filled value whose key is one of `names` or contains one of them. Unfilled {{placeholders}} don't count."""
+    for want in names:
+        for k, v in d.items():
+            kl = k.lower()
+            if want == "name" and any(x in kl for x in ("business", "shop", "provider", "company", "service", "event")):
+                continue
+            if (kl == want or want in kl) and isinstance(v, (str, int, float)) and str(v).strip() and "{{" not in str(v):
+                return str(v).strip()
+    return ""
+
+
 def draft_booking(step_inputs: dict, details: dict) -> dict:
-    """Build the booking terms shown on the approval card from the plan and the user's details."""
+    """Build the booking terms shown on the approval card from the plan and the user's details. Planners don't always use
+    the exact key names, so fall back to keys that contain the name, and to any email address the user gave."""
+    si, de = dict(step_inputs or {}), dict(details or {})
+    both = {**de, **si}
     now = datetime.now(timezone.utc)
-    after = parse(step_inputs.get("after")) or now
-    before = parse(step_inputs.get("before")) or (after + timedelta(days=7))
+    after = parse(_pick(si, "after", "window_start", "start", "earliest", "from")) or now
+    before = parse(_pick(si, "before", "window_end", "end", "latest", "until")) or (after + timedelta(days=7))
+    if before <= after:
+        before = after + timedelta(days=7)
     provider = config.env("CALCOM_BUSINESS_NAME") or "the configured Cal.com account (team demo)"
-    requested = str(step_inputs.get("business") or details.get("business") or "").strip()
+    requested = _pick(si, "business") or _pick(de, "business")
+    email = _pick(si, "email") or _pick(de, "email")
+    if not _EMAIL.fullmatch(email or ""):
+        found = _EMAIL.findall(" ".join(str(v) for v in both.values() if isinstance(v, str) and "{{" not in v))
+        email = found[0] if found else ""
+    name = _pick(si, "attendee_name", "name") or _pick(de, "name")
     return {"kind": "booking", "event_type": int(config.env("CALCOM_EVENT_TYPE_ID") or 0), "provider_name": provider,
             "requested_business": requested, "substitution_approved": False,
-            "service": str(step_inputs.get("service") or details.get("service") or ""),
-            "attendee": str(step_inputs.get("email") or details.get("email") or "").strip().lower(),
-            "attendee_name": str(step_inputs.get("name") or details.get("name") or ""),
-            "window_start": _iso(after), "window_end": _iso(before), "busy": step_inputs.get("busy") or details.get("busy") or [],
-            "timezone": step_inputs.get("timezone") or details.get("timezone") or "America/Los_Angeles"}
+            "service": _pick(si, "service") or _pick(de, "service"),
+            "attendee": email.strip().lower(), "attendee_name": name,
+            "window_start": _iso(after), "window_end": _iso(before), "busy": si.get("busy") or de.get("busy") or [],
+            "timezone": si.get("timezone") or de.get("timezone") or "America/Los_Angeles"}
+
+
+def describe_window(intent: dict) -> str:
+    """'Sun Dec 6, 12:00 PM to 5:00 PM (America/Los_Angeles)' instead of raw UTC timestamps."""
+    try:
+        from zoneinfo import ZoneInfo
+
+        tz = ZoneInfo(intent.get("timezone") or "America/Los_Angeles")
+        a, b = parse(intent["window_start"]).astimezone(tz), parse(intent["window_end"]).astimezone(tz)
+        f = lambda d: d.strftime("%a %b %-d, %-I:%M %p")
+        end = b.strftime("%-I:%M %p") if a.date() == b.date() else f(b)
+        return f"{f(a)} to {end} ({tz.key})"
+    except Exception:
+        return f"{intent.get('window_start')} to {intent.get('window_end')}"
 
 
 def needs_substitution(intent: dict) -> bool:

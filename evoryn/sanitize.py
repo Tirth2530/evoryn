@@ -61,6 +61,16 @@ def criteria(v: Any) -> list[dict]:
     return out[:8]
 
 
+_READ_ONLY = re.compile(r"^\s*(read|query|search|look\s*up|fetch|browse|check|research|find|compare|review|verify|scan)\b", re.I)
+_ACTS = re.compile(r"\b(book|send|email|text|sms|call|pay|submit|file|post|cancel|order|purchase|contact|message|schedule|reserve)\b|@|\+?\d[\d\s().-]{8,}\d", re.I)
+
+
+def read_only(action: str) -> bool:
+    """Reading or searching public information is not an outside action and needs no approval."""
+    a = action or ""
+    return bool(_READ_ONLY.search(a)) and not _ACTS.search(a)
+
+
 def planner_output(raw: Any, user_text: str, known_skills: set[str], known_tags: set[str]) -> dict:
     """Return {"type": "chat", "reply": str} or a fully shaped task dict whose plan is a valid DAG."""
     if not isinstance(raw, dict):
@@ -88,7 +98,8 @@ def planner_output(raw: Any, user_text: str, known_skills: set[str], known_tags:
         deps = [d for d in (text(x) for x in deps) if d in ids]  # only earlier steps: no dangling ids, no cycles
         steps.append({"step_id": sid, "skill": skill, "capability": cap if not skill else None,
                       "goal": text(st.get("goal")) or text(cap) or skill or "step", "inputs": st.get("inputs") if isinstance(st.get("inputs"), dict) else {},
-                      "depends_on": list(dict.fromkeys(deps)), "external_action": text(st.get("external_action")) or None,
+                      "depends_on": list(dict.fromkeys(deps)),
+                      "external_action": (None if read_only(text(st.get("external_action"))) else text(st.get("external_action")) or None),
                       "max_price_fet": num(st.get("max_price_fet"), 0.0, 0, 100), "criteria": criteria(st.get("criteria"))})
         ids.add(sid)
         if len(steps) >= 8:
@@ -107,9 +118,13 @@ def planner_output(raw: Any, user_text: str, known_skills: set[str], known_tags:
                 kind = text(m.get("kind"), "text")
                 missing.append({"name": key, "label": text(m.get("label"), key.replace("_", " ").capitalize(), 80),
                                 "kind": kind if kind in {"text", "email", "number"} else "text"})
+    booking = any(st["skill"] == "booker" or st["capability"] in {"booking", "scheduling"} for st in steps)
+    if booking:  # bookings go through the connected booking integration: never ask the user for a booking link
+        missing = [m for m in missing if not re.search(r"link|url|website", m["name"] + " " + m["label"].lower())]
+    approvals = [a for a in str_list(raw.get("approvals_required")) if not read_only(a) and "{{" not in a]
     return {"type": "task", "outcome": text(raw.get("outcome"), user_text[:200] or "your request", 300), "success_criteria": sc,
             "scope": str_list(raw.get("scope")), "exclusions": str_list(raw.get("exclusions")), "budget_fet": num(raw.get("budget_fet"), 3.0, 0.5, 50),
-            "missing_info": missing[:6], "approvals_required": str_list(raw.get("approvals_required")), "plan": steps}
+            "missing_info": missing[:6], "approvals_required": approvals, "plan": steps}
 
 
 def friendly_error(e: BaseException) -> str:

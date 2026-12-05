@@ -689,8 +689,19 @@ async def guardian_work(wc: WorkContext) -> WorkOutput:
         blob = " ".join(str(v) for v in inp.values())
         for m in EMAIL_RE.findall(blob):
             targets.add(m.lower())
-        for m in PHONE_RE.findall(blob):
-            targets.add(re.sub(r"[^\d+]", "", m))
+        for k, v in inp.items():  # phone numbers only where a phone number belongs, never dates, ZIPs or years
+            if not isinstance(v, (str, int)):
+                continue
+            v = str(v)
+            phoney = re.search(r"phone|tel|mobile|sms|call|number|recipient|contact|to$", str(k), re.I) or \
+                re.fullmatch(r"\s*\+?[\d\s().-]{10,}\s*", v)
+            if not phoney:
+                continue
+            for m in PHONE_RE.findall(v):
+                d = re.sub(r"[^\d+]", "", m)
+                if re.search(r"\d{4}-\d{2}-\d{2}", m) or not (10 <= len(d.lstrip("+")) <= 15):
+                    continue
+                targets.add(d)
     for doc_key in ("document", "text"):
         for st in c.get("plan", []):
             t = str((st.get("inputs") if isinstance(st.get("inputs"), dict) else {}).get(doc_key, ""))

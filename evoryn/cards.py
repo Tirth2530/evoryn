@@ -38,7 +38,7 @@ def _short(s: str, n: int = 140) -> str:
 def contract_review(c: OutcomeContract, crew: list[dict]) -> MetadataContent:
     rows = [
         ReviewSummaryRow(label="Outcome", value=_short(c.outcome, 220)),
-        ReviewSummaryRow(label="Done means", value=_short("; ".join(s.description for s in c.success_criteria), 300)),
+        ReviewSummaryRow(label="Done means", value=_short("; ".join(s.description for s in c.success_criteria), 600)),
         ReviewSummaryRow(label="Crew", value=_short(", ".join(f"{m['name']} ({m['price_fet']:g} FET)" for m in crew), 300)),
         ReviewSummaryRow(label="Budget cap", value=f"{c.budget_fet:g} FET, nothing spent above this"),
     ]
