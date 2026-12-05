@@ -197,6 +197,12 @@ def clean_search(r: Any) -> dict:
         seen.add(url)
         title = c.get("title") if isinstance(c.get("title"), str) and c.get("title") else url
         cites.append({"url": url, "title": title[:200]})
+    # Some responses carry the links only inline in the text, with no annotations. Those are still the model's sources;
+    # the Verifier fetches each one, so a made up link fails there rather than being trusted.
+    for title, url in re.findall(r"\[([^\]]{1,200})\]\((https?://[^\s)]+)\)", answer):
+        if url not in seen:
+            seen.add(url)
+            cites.append({"url": url, "title": title})
     return {"answer": answer.strip(), "citations": cites}
 
 

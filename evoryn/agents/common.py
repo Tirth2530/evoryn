@@ -125,17 +125,23 @@ def claims_from(answer: str, limit: int = 6, url: str = "") -> list[dict]:
 
     from ..entail import make_claim, sentences
 
+    def build(ss):
+        out = [make_claim(_clean_claim(x)) for x in ss]
+        out = [c for c in out if c["text"] and c["subject"] and (c["figures"] or len(c["subject"]) >= 2)
+               and not re.match(r"(?i)(as of|i found|here (is|are)|these are|below|note:?)\b", c["text"])]
+        out.sort(key=lambda c: not c["figures"])
+        return out[:limit]
+
     sents = sentences(answer or "")
-    if url:
+    if url:  # a link that only follows a bare citation ("Civil Code 1950.5.") still supports the answer around it
         base = url.split("?")[0].rstrip("/")
         dom = urlparse(url).netloc.lower().removeprefix("www.")
-        mine = [x for x in sents if base in x or (dom and dom in x.lower())]
-        sents = mine or sents
-    out = [make_claim(_clean_claim(x)) for x in sents]
-    out = [c for c in out if c["text"] and c["subject"] and (c["figures"] or len(c["subject"]) >= 2)
-           and not re.match(r"(?i)(as of|i found|here (is|are)|these are|below|note:?)\b", c["text"])]
-    out.sort(key=lambda c: not c["figures"])
-    return out[:limit]
+        idx = [i for i, x in enumerate(sents) if base in x or (dom and dom in x.lower())]
+        near = sorted({j for i in idx for j in (i - 1, i) if j >= 0})  # the cited sentence and the one it closes
+        mine = build([sents[j] for j in near])
+        if mine:
+            return mine
+    return build(sents)
 
 
 def citations_to_evidence(citations: list[dict], limit: int = 6, answer: str = "") -> list[Evidence]:
