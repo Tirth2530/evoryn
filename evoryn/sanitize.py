@@ -118,6 +118,8 @@ def planner_output(raw: Any, user_text: str, known_skills: set[str], known_tags:
                 kind = text(m.get("kind"), "text")
                 missing.append({"name": key, "label": text(m.get("label"), key.replace("_", " ").capitalize(), 80),
                                 "kind": kind if kind in {"text", "email", "number"} else "text"})
+    # the user's time zone is known (America/Los_Angeles default); never ask for it
+    missing = [m for m in missing if not re.search(r"time\s*zone|timezone|utc|offset", m["name"] + " " + m["label"].lower())]
     booking = any(st["skill"] == "booker" or st["capability"] in {"booking", "scheduling"} for st in steps)
     if booking:  # bookings go through the connected booking integration: never ask the user for a booking link
         missing = [m for m in missing if not re.search(r"link|url|website", m["name"] + " " + m["label"].lower())]

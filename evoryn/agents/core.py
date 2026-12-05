@@ -60,8 +60,15 @@ Rules:
   after/before are ISO 8601 with the user's UTC offset bounding the window they asked for (e.g. "Sunday 12 to 5 pm" in
   California -> "2026-12-06T12:00:00-08:00" and "2026-12-06T17:00:00-08:00"). If name or email is missing, the
   missing_info names must be exactly "name" and "email".
-- Steps run in parallel unless depends_on says otherwise. 2 to 8 steps.
-- Give each step "criteria": machine checkable conditions on that step's output data, e.g.
+- Steps run in parallel unless depends_on says otherwise. Use the FEWEST steps that get the outcome: 1 step when one
+  agent can do it. Never add steps that only check, verify, read back, preflight, validate, cross-check, summarize or
+  rewrite another step's result: the Verifier checks every delivery and you write the final answer yourself.
+- Never ask the user for a time zone or UTC offset; assume America/Los_Angeles unless they name another place.
+- If the user explicitly asks you to build, create or make a NEW agent, plan exactly one step with skill
+  "genesis:<what the agent does, in a few words>" and inputs {"fields": [the output field names], "sample": the user's
+  example or ""}. Put the user's worked examples in inputs.examples as [{"input": ..., "output": ...}] when they gave any.
+- Give each step "criteria" only on fields listed in that agent's "returns". If its "returns" is empty, give no
+  criteria for that step (the agent's own evidence checks still apply). Criteria are machine checkable conditions, e.g.
   {"type":"count","path":"places","op":">=","value":3} or {"type":"number","path":"band.typical_usd","op":">","value":0}.
   The agent's own evidence requirements are added automatically; only add criteria that encode the USER's goal.
 - success_criteria: what done means to the user in plain words. exclusions: what you will NOT promise.
@@ -105,7 +112,7 @@ def catalog() -> list[dict]:
         rep = store.reputation(a["skill"])
         out.append({"skill": a["skill"], "name": a["name"], "job": m.get("tagline"), "tags": m.get("capability_tags"),
                     "price_fet": m.get("price_fet"), "reliability": round(rep["score"], 2), "generated": bool(a["generated"]),
-                    "real": m.get("real"), "sandbox": m.get("sandbox")})
+                    "real": m.get("real"), "sandbox": m.get("sandbox"), "returns": sorted(store.output_keys(a["skill"]))})
     return out
 
 
@@ -797,6 +804,10 @@ class EvorynCore(EvoAgent):
     async def _genesis_step(self, ctx: Context, sender: str, step: dict, inputs: dict, capability: str, sample: str,
                             fields: list | None = None, job_id: str = "") -> dict:
         fields = fields or inputs.get("fields") or []
+        if not sample:  # no pasted document: give Genesis the user's own words and worked examples to design and test from
+            ex = inputs.get("examples")
+            sample = "\n".join(x for x in (str(inputs.get("sample") or ""), json.dumps(ex) if ex else "",
+                                            str(store.get_session(sender).get("user_text") or "")) if x).strip()
         g = await self.hire(ctx, "genesis", f"Build an agent: {capability}", {"capability": capability, "sample": sample, "fields": fields}, job_id)
         gd = loads(g.data_json, {}) or {}
         if g.status != V.VERIFIED.value or not gd.get("skill"):

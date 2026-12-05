@@ -6,6 +6,7 @@ money, trust and recovery decisions show up as typed messages in the ledger.
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 from pathlib import Path
 
@@ -344,7 +345,9 @@ async def _recompute(spec: dict | None) -> tuple[str, str]:
             code_path = hv if hv.exists() else folder / "handler.py"
             if text is None or not code_path.exists():
                 return C.UNCONFIRMED.value, "inputs or code version not available to rerun"
-            r = (await asyncio.to_thread(run_code, code_path.read_text(), [{"text": text.decode(errors="replace")}]))[0]
+            raw_in = text.decode(errors="replace")
+            payload = json.loads(raw_in) if spec.get("input_kind") == "json" else {"text": raw_in}
+            r = (await asyncio.to_thread(run_code, code_path.read_text(), [payload]))[0]
             if not r.get("ok"):
                 return C.FAILED.value, f"rerun crashed: {r.get('error')}"
             ok, diffs = compare({k: v for k, v in (spec.get("output") or {}).items()}, r["result"])

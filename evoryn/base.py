@@ -239,6 +239,19 @@ def _sabotage(out: WorkOutput, mode: str) -> WorkOutput:
     return WorkOutput(status=TaskStatus.DELIVERED.value, summary=out.summary + " (all done, trust me)", data=out.data, evidence=fake)
 
 
+def split_step_criteria(skill: str, data: dict, criteria) -> tuple[list, list]:
+    """(applicable, skipped). A planner check on a field this agent has never returned (in this delivery or any
+    earlier one) was invented by the planner: it can't be met and says nothing about the work, so it is skipped and
+    reported. A field the agent normally returns but left out this time still counts, and fails."""
+    known = store.output_keys(skill) | {str(k) for k in (data or {})}
+    keep, skipped = [], []
+    for c in (criteria or []):
+        path = str((c.get("path") if isinstance(c, dict) else getattr(c, "path", "")) or "")
+        root = re.split(r"[.\[]", path, 1)[0] if path else ""
+        (skipped if root and root not in known else keep).append(c)
+    return keep, skipped
+
+
 @dataclass
 class AgentSpec:
     skill: str
@@ -708,10 +721,18 @@ class EvoAgent:
 
         # 2. outcome: seller's standing evidence requirements + this step's criteria, judged in code
         seller = store.agent(result.skill) or target
-        all_criteria = list(seller["manifest"].get("criteria") or []) + list(criteria or [])
+        # A planner check on a field this agent has never returned was invented by the planner, so it can't be met and
+        # it isn't evidence of bad work. Skip it (and say so). A field the agent normally returns but left out still fails.
+        step_criteria, skipped = split_step_criteria(result.skill, data, criteria)
+        all_criteria = list(seller["manifest"].get("criteria") or []) + step_criteria
         executed = result.status in {TaskStatus.DELIVERED.value, TaskStatus.AWAITING_EXTERNAL.value}
         outcome = judge(all_criteria, data, evidence, result.status) if executed and all_criteria else \
             {"passed": False, "results": [], "note": "no criteria" if executed else "not executed"}
+        for c in skipped:
+            outcome.setdefault("results", []).append({"criterion": c if isinstance(c, dict) else c.model_dump(), "pass": None,
+                                                      "detail": f"not applicable: {result.skill} doesn't return '{c.get('path') if isinstance(c, dict) else c.path}'"})
+        if executed and data:
+            store.note_output_keys(result.skill, data.keys())
         claims = Claims(executed=executed, provider_confirmed=bool(vdata.get("provider_confirmed")),
                         outcome_verified=bool(outcome["passed"]), simulated=bool(vdata.get("simulated")),
                         notes=vdata.get("notes", [])[:6])

@@ -137,10 +137,13 @@ def claims_from(answer: str, limit: int = 6, url: str = "") -> list[dict]:
         base = url.split("?")[0].rstrip("/")
         dom = urlparse(url).netloc.lower().removeprefix("www.")
         idx = [i for i, x in enumerate(sents) if base in x or (dom and dom in x.lower())]
-        near = sorted({j for i in idx for j in (i - 1, i) if j >= 0})  # the cited sentence and the one it closes
+        # the cited sentence, plus the one before it when that sentence cites nothing itself (a citation that closes it)
+        near = sorted({j for i in idx for j in (i - 1, i) if j >= 0 and (j == i or not re.search(r"https?://", sents[j]))})
         mine = build([sents[j] for j in near])
         if mine:
             return mine
+        # nothing usable next to the link: fall back only to sentences that cite no other source
+        return build([x for x in sents if base in x or not re.search(r"https?://", x)])
     return build(sents)
 
 

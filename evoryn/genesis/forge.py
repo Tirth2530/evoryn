@@ -6,6 +6,8 @@ Archetypes
   transform  deterministic extraction / reconciliation code          (code, tournament, hidden tests)
   verifier   deterministic acceptance check returning {passed, reason}(code, tournament, hidden tests)
   optimizer  constrained allocation / planning returning a solution   (code, tournament, hidden tests)
+  compute    deterministic calculation on structured values (dates, amounts, rates) (code, tournament, hidden
+             tests that an independent reference solver must agree with)
   composite  a new reusable specialist composed from existing agents  (declarative workflow, validated)
   monitor    watches an existing agent's output for a condition       (declarative criteria, validated)
 
@@ -29,8 +31,11 @@ from .sandbox_run import ALLOWED_IMPORTS, UnsafeCode, WeakIsolation, backend, co
 
 V = TaskStatus
 PASS_RATIO = 0.8
-CODE_ARCHETYPES = {"transform", "verifier", "optimizer"}
+CODE_ARCHETYPES = {"transform", "verifier", "optimizer", "compute"}
 ARCHETYPES = CODE_ARCHETYPES | {"composite", "monitor"}
+COMPUTE_STRATEGIES = ["Use datetime/decimal from the standard library; parse inputs defensively; compute step by step.",
+                      "Write small pure helper functions, validate every input, and return None for invalid input rather than guessing.",
+                      "Normalize all inputs first (dates to date objects, money to Decimal), then apply the rule once, then format outputs."]
 STRATEGIES = ["Use labeled regular expressions and normalize whitespace first.",
               "Parse line by line into a key/value map, then pick fields with tolerant key matching.",
               "Write small pure helper functions, validate every output, and return None rather than guessing."]
@@ -73,9 +78,11 @@ async def design(capability: str, sample: str, fields: list[str]) -> dict:
         "- transform: deterministic extraction/reconciliation from text or JSON (fields out)\n"
         "- verifier: deterministic check that returns {passed: bool, reason: str}\n"
         "- optimizer: deterministic constrained choice/allocation (e.g. pick cheapest plan under constraints)\n"
+        "- compute: deterministic calculation on structured values: dates, deadlines, amounts, rates, splits, conversions\n"
         "- composite: the job is a new combination of EXISTING agents (no new code); give a workflow\n"
         "- monitor: watch an existing agent's output and fire when a condition holds\n"
-        "Prefer composite when existing agents can already do every part. Prefer code archetypes only for deterministic logic.",
+        "Prefer composite when existing agents can already do every part. Prefer code archetypes only for deterministic logic. "
+        "Any calculator (dates, money, units, prorating, splitting) is compute.",
         f"Capability gap: {capability}\nOutput fields (if known): {fields}\nExisting agents: {json.dumps(catalog_for_design())}\n"
         f"Sample input (truncated):\n{sample[:2500]}\n\n"
         "Return {archetype, name (2 to 4 words), tagline, rationale, method, output_fields: [..], "
@@ -148,6 +155,8 @@ def validate_monitor(mon: dict) -> list[str]:
 
 
 async def examine(archetype: str, capability: str, sample: str, fields: list[str], n: int = 8) -> list[dict]:
+    if archetype == "compute":
+        return await examine_compute(capability, sample, fields, n)
     shape = {"transform": "inputs={'text': <document>}, expected={field: value_or_null}; values must appear verbatim in the text",
              "verifier": "inputs={...}, expected={'passed': true|false}",
              "optimizer": "inputs={...problem...}, expected={...the unique optimal answer fields...}"}.get(archetype, "inputs={...}, expected={...}")
@@ -174,11 +183,50 @@ async def examine(archetype: str, capability: str, sample: str, fields: list[str
     return tests
 
 
+async def examine_compute(capability: str, sample: str, fields: list[str], n: int = 8) -> list[dict]:
+    """Tests for a calculator. The Examiner also writes an independent reference solver; a test is kept only when
+    the reference, run in the sandbox, reproduces the Examiner's expected answer. A wrong hand calculation in a
+    hidden test would otherwise sink every honest candidate."""
+    got = await llm.json_call(
+        "You are the Examiner, independent from the Builder. Write unseen test cases for a deterministic calculator agent, "
+        "and a small reference solver. Every test uses the SAME input keys. Dates are strings 'YYYY-MM-DD', money and "
+        "quantities are numbers. Cover normal cases and edge cases (month and year boundaries, leap years, zero, large "
+        "values, one invalid input whose expected outputs are all null).",
+        f"Capability: {capability}\nOutput fields: {fields}\nUser's example:\n{sample[:2000]}\n\n"
+        f'Return {{"input_keys": [..], "tests": [{{"inputs": {{...}}, "expected": {{field: value}}}}], '
+        f'"reference": "python source defining def run(inputs: dict) -> dict using only the standard library"}} with exactly {n} tests.',
+        max_tokens=7000)
+    if not isinstance(got, dict):
+        return []
+    raw = [t for t in (got.get("tests") or []) if isinstance(t, dict) and isinstance(t.get("inputs"), dict)
+           and isinstance(t.get("expected"), dict) and t["expected"]]
+    if not raw:
+        return []
+    keys = set(got.get("input_keys") or raw[0]["inputs"].keys())
+    raw = [t for t in raw if set(t["inputs"].keys()) == keys]
+    if fields:
+        raw = [{**t, "expected": {k: t["expected"].get(k) for k in fields}} for t in raw]
+    ref = re.sub(r"^```(?:python)?\s*|```\s*$", "", str(got.get("reference") or "").strip(), flags=re.M)
+    if not ref:
+        return []
+    try:
+        outs = run_code(ref, [t["inputs"] for t in raw])
+    except UnsafeCode:
+        return []
+    keep = []
+    for t, r in zip(raw, outs):
+        if r.get("ok") and compare(t["expected"], r.get("result") or {})[0]:
+            keep.append({"inputs": t["inputs"], "expected": t["expected"]})
+    return keep
+
+
 async def build_candidate(archetype: str, spec: dict, sample: str, fields: list[str], visible: list[dict], strategy: str,
                           feedback: str = "", incumbent: str = "") -> str:
     contract = {"transform": f"Return a dict with exactly these keys: {fields} (None when absent).",
                 "verifier": "Return {'passed': bool, 'reason': str}.",
-                "optimizer": "Return a dict with the solution fields; deterministic tie breaking."}.get(archetype, "Return a dict.")
+                "optimizer": "Return a dict with the solution fields; deterministic tie breaking.",
+                "compute": f"Inputs have exactly the keys used in the visible tests. Return a dict with exactly these keys: {fields} "
+                           "(all None when an input is invalid). Dates as 'YYYY-MM-DD' strings."}.get(archetype, "Return a dict.")
     code = await llm.text_call(
         f"You are a Builder. Write ONE Python module with `def run(inputs: dict) -> dict`. {contract} Deterministic only. "
         f"Allowed imports: {sorted(ALLOWED_IMPORTS)}. No eval/exec/open/getattr, no dunder attributes, no network, no files. "
@@ -222,7 +270,8 @@ async def tournament(wc: WorkContext, archetype: str, spec: dict, sample: str, f
     n = n or int(os.getenv("EVORYN_GENESIS_CANDIDATES", "3"))
     entries = []
     for i in range(n):
-        strat = STRATEGIES[i % len(STRATEGIES)]
+        pool_ = COMPUTE_STRATEGIES if archetype == "compute" else STRATEGIES
+        strat = pool_[i % len(pool_)]
         code, feedback = "", ""
         for round_ in range(2):  # each candidate gets one repair round using VISIBLE failures only
             code = await build_candidate(archetype, spec, sample, fields, visible, strat, feedback, incumbent)
@@ -355,6 +404,8 @@ async def forge_agent(wc: WorkContext) -> WorkOutput:
                           evidence=[Evidence(kind="test_report", ref="genesis", detail={"passed": False, "hidden_passed": hid["passed"], "hidden_total": hid["total"]})])
     _write_version(skill, 1, code)
     (config.GENERATED_DIR / skill / "tests.json").write_text(json.dumps({"visible": visible, "hidden": hidden}, indent=1))
+    if arch != "transform" and visible:  # structured inputs: remember their shape so callers can be mapped onto it
+        base["input_example"] = visible[0]["inputs"]
     manifest = {**base, "hidden": f"{hid['passed']}/{hid['total']}", "hidden_passed": hid["passed"], "hidden_total": hid["total"],
                 "code_sha256": best["sha"], "isolation": iso, "tournament": [{"candidate": e["candidate"], "hidden": f"{e['hidden']['passed']}/{e['hidden']['total']}",
                                                                               "latency_ms": e["hidden"]["latency_ms"]} for e in entries]}

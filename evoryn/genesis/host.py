@@ -41,7 +41,7 @@ def _code_work(manifest: dict):
             payload = {"text": text}
         else:
             text = ""
-            payload = {k: v for k, v in wc.inputs.items() if not k.startswith("_")}
+            payload = await _structured_inputs(manifest, wc)
         res = (await asyncio.to_thread(run_code, code, [payload]))[0]
         if not res.get("ok"):
             return WorkOutput(status=V.FAILED.value, summary=f"{manifest['name']} v{version} crashed: {res.get('error')}")
@@ -51,7 +51,10 @@ def _code_work(manifest: dict):
                        detail={"code_sha256": manifest.get("code_sha256", ""),
                                "recompute": {"op": "genesis_run", "skill": manifest["skill"], "version": version, "input": blob,
                                              "output": {k: v for k, v in out.items() if v not in (None, "")} if arch == "transform" else out}})
-              ] if arch == "transform" else [Evidence(kind="computation", ref=f"{manifest['skill']}@v{version}", detail={})]
+              ] if arch == "transform" else [Evidence(kind="computation", ref=f"{manifest['skill']}@v{version}",
+                                                      detail={"code_sha256": manifest.get("code_sha256", ""),
+                                                              "recompute": {"op": "genesis_run", "skill": manifest["skill"], "version": version,
+                                                                            "input": blob, "input_kind": "json", "output": out}})]
         if arch == "transform":
             found = {k: v for k, v in out.items() if v not in (None, "")}
             unsupported = [k for k, v in found.items() if str(v).lower() not in text.lower()]
@@ -64,9 +67,33 @@ def _code_work(manifest: dict):
                 data={"fields": {k: {"value": v} for k, v in found.items()}, "missing": [f for f in manifest["fields"] if f not in found],
                       "unsupported": unsupported, "version": version, "input_text": text[:4000]},
                 evidence=ev)
-        return WorkOutput(summary=f"{manifest['name']} v{version}: {json.dumps(out)[:300]}", data={"result": out, "version": version}, evidence=ev)
+        if arch == "compute" and out and all(v in (None, "") for v in out.values()):
+            return WorkOutput(status=V.FAILED.value, summary=f"{manifest['name']} couldn't compute from those inputs: {json.dumps(payload)[:200]}",
+                              data={"result": out, "inputs": payload, "version": version}, evidence=ev)
+        shown = ", ".join(f"{k} = {v}" for k, v in out.items()) if isinstance(out, dict) else json.dumps(out)[:300]
+        return WorkOutput(summary=f"{manifest['name']} v{version}: {shown}"[:400], data={"result": out, "inputs": payload, "version": version}, evidence=ev)
 
     return work
+
+
+async def _structured_inputs(manifest: dict, wc: WorkContext) -> dict:
+    """A code agent takes the exact input keys its tests used. When a caller (EVORYN, ASI:One, another agent) sends
+    free text instead, map that text onto those keys; the code itself never sees the free text."""
+    given = {k: v for k, v in wc.inputs.items() if not str(k).startswith("_")}
+    example = manifest.get("input_example") or {}
+    if not example or all(k in given for k in example):
+        return {k: given[k] for k in example} if example else given
+    from .. import llm
+
+    text = " ".join(str(v) for k, v in given.items() if isinstance(v, (str, int, float)) and k not in example) + " " + str(wc.task.goal or "")
+    try:
+        got = await llm.json_call("Fill the input keys for a calculator from the request. Use the same types and formats as the "
+                                  "example (dates 'YYYY-MM-DD'). Use null for anything the request doesn't give. Return JSON with exactly those keys.",
+                                  f"Keys and example values: {json.dumps(example)}\nRequest: {text[:2000]}", max_tokens=400)
+    except Exception:
+        got = {}
+    got = got if isinstance(got, dict) else {}
+    return {k: given.get(k, got.get(k)) for k in example}
 
 
 def _composite_work(manifest: dict):
@@ -121,6 +148,9 @@ CRITERIA = {
                             {"type": "count", "path": "unsupported", "op": "==", "value": 0, "description": "no unsupported values"}],
     "verifier": lambda m: [{"type": "field", "path": "result.reason", "description": "verdict with a reason"}],
     "optimizer": lambda m: [{"type": "field", "path": "result", "description": "solution returned"}],
+    "compute": lambda m: [{"type": "field", "path": "result", "description": "calculation returned"},
+                          {"type": "evidence", "kind": "computation", "states": ["confirmed"], "min": 1,
+                           "description": "the Verifier re-ran the code on the same inputs and got the same answer"}],
     "composite": lambda m: [{"type": "field", "path": "steps_ok", "description": "every sub agent's outcome verified"}],
     "monitor": lambda m: [{"type": "field", "path": "observed", "description": "observation recorded"}],
 }
@@ -137,7 +167,7 @@ def make_spec(manifest: dict) -> AgentSpec:
                     + (f"Won a tournament with {manifest.get('hidden')} hidden tests." if manifest.get("hidden") else ""),
         capabilities=[manifest["capability"]], tools=tools, price_fet=float(manifest.get("price_fet", 0.5)), work=work,
         generated=True, version=str(manifest.get("version", 1)), archetype=arch,
-        capability_tags=manifest.get("tags") or (["extraction", "documents"] if arch == "transform" else [arch]),
+        capability_tags=manifest.get("tags") or (["extraction", "documents"] if arch == "transform" else ["calculation"] if arch == "compute" else [arch]),
         criteria=CRITERIA[arch](manifest), real=[] if arch in {"composite", "monitor"} else ["Deterministic isolated execution with provenance checks"],
         subcontracts=[s["skill"] for s in manifest.get("workflow", {}).get("steps", [])] + ([manifest["monitor"]["watch_skill"]] if arch == "monitor" else []),
         starter_prompts=[f"{manifest['capability']}"])

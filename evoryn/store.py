@@ -458,6 +458,18 @@ def kv_get(k: str, default: Any = None) -> Any:
     return json.loads(rows[0]["v"]) if rows else default
 
 
+def output_keys(skill: str) -> set[str]:
+    """Top level fields this agent has actually returned before (learned from deliveries)."""
+    return set(kv_get(f"outkeys:{skill}", []) or [])
+
+
+def note_output_keys(skill: str, keys) -> None:
+    have = output_keys(skill)
+    new = have | {str(k) for k in keys if not str(k).startswith("_")}
+    if new != have:
+        kv_set(f"outkeys:{skill}", sorted(new)[:60])
+
+
 def kv_set(k: str, v: Any) -> None:
     _x("INSERT INTO kv(k,v) VALUES (?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (k, dumps(v)))
 

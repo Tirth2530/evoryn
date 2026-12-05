@@ -18,6 +18,7 @@ You tell EVORYN what needs to happen, inside ASI:One. It writes an outcome contr
 | `Find 3 auto repair shops near San Jose 95112 with phone numbers.` | Locus and Scholar are hired for the same job. Locus's OpenStreetMap listings are re-checked by the Verifier and Locus is **paid in testnet FET**; web sources that can't be verified earn nothing. |
 | `How many days does a California landlord have to return a security deposit? Cite the law.` | Scholar researches; the Verifier opens the statute and confirms the exact sentence ("no later than 21 calendar days…") before any money moves. |
 | `Is $480 fair for front brake pads and rotors on a 2018 Civic?` | Price Scout and Market bid; the winner must show sourced prices. |
+| `Build a new agent that calculates the date a California landlord must return a deposit: 21 days after move out. Example: Nov 20, 2026 → Dec 11, 2026.` | Genesis designs a calculator, writes hidden tests checked by an independent reference solver, runs a tournament of candidates, launches the winner, and EVORYN hires it. The Verifier re-runs the code to confirm the answer. |
 | `who got paid` · `proof` · `status` | The money trail, the evidence behind each step, and what is still running. |
 
 Every job ends with an outcome receipt card that keeps four claims apart: **executed**, **confirmed by the provider**, **outcome verified**, **paid**.
@@ -63,7 +64,7 @@ Real problems don't arrive one task at a time. A stolen phone means security, tr
 | **Outcome Judge** | Deterministic evaluation of acceptance criteria (evidence counts, fields, numbers, lists, text) |
 | **Watchdog** | Health pings, retry policy, failover |
 | **Guardian** | Contract review. Only destinations the user typed (or pre approved) can be contacted. Flags prompt injection |
-| **Genesis** | Agent foundry: transform, verifier, optimizer (code, tournaments, hidden tests, real isolation), composite (new specialist made of existing agents), monitor (watches an agent's output) |
+| **Genesis** | Agent foundry: transform, verifier, optimizer, compute (code, tournaments, hidden tests checked by a reference solver, real isolation), composite (new specialist made of existing agents), monitor (watches an agent's output) |
 | **Mission Control** | Optional 3D view of the live agent economy, task graphs with claims, lineage, timeline replay. Local only, token protected |
 
 ## How a job runs
@@ -141,6 +142,7 @@ See [docs/HERO_MISSION.md](docs/HERO_MISSION.md). The brakes booking is Mission 
 python tests/test_p0.py           # 45 audit regression checks: grants, payments, proofs, idempotency, graphs, isolation
 python tests/test_v2.py           # 42 acceptance checks: runtime, verification, market, payments, Genesis, memory, dashboard
 python tests/test_adversarial.py  # 30 checks: sandbox escapes, injection, consent, budget, card schemas
+python tests/test_live.py         # 14 checks from real ASI:One runs: web verification, invented criteria, booking terms, Genesis calculators
 python tests/test_v5.py           # 42 checks from the v4 audit: crash windows, simulated vs real money, invoices, approved intents, entailment, direct hire
 python demos/stress.py            # chaos test: a deliberately messy model through every agent; fails on any error, raw text or repeat in chat
 python tests/test_v4.py           # 25 checks from the v3 audit: exact transfers, claim support, mailbox readback, direct hire, bookings, money
