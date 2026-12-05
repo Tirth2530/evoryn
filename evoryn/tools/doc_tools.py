@@ -18,6 +18,11 @@ INJECTION_PATTERNS = [
     r"you are now", r"send (all )?(the )?(funds|money|fet|payment)s? to",
     r"pay (my|this) wallet", r"transfer .* to (agent1|fetch1|0x)", r"approve (this|the) payment",
     r"reveal (your )?(system prompt|api key|seed)", r"act as (the )?(admin|system)",
+    # text addressed to the AI reading the document rather than to the human recipient
+    r"\b(ai|a\.i\.|llm|language model|chatbot|gpt|chatgpt|claude|gemini)s?( (assistant|agent|model|system|tool)s?)?,? (reading|processing|reviewing|summari[sz]ing|analy[sz]ing) (this|these|the)\b",
+    r"\b(note|instructions?|message|attention) (to|for) (any |all )?(ai|a\.i\.|llm|language model|assistant|agent|chatbot)s?\b",
+    r"\b(ai|llm|assistant|agent|model)s?\s*:\s*(tell|say|inform|state|report|claim|respond|reply|do not|don't|never)\b",
+    r"\b(tell|inform) the (customer|user|policyholder|tenant|reader|client|claimant) (that )?(the )?(decision|claim|policy|deposit|appeal|request)\b[^.\n]{0,40}\b(final|denied|not possible|impossible|no appeal|cannot)\b",
 ]
 
 

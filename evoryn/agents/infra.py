@@ -695,6 +695,8 @@ async def guardian_work(wc: WorkContext) -> WorkOutput:
     for doc_key in ("document", "text"):
         for st in c.get("plan", []):
             t = str((st.get("inputs") if isinstance(st.get("inputs"), dict) else {}).get(doc_key, ""))
+            if "{{USER_DOC}}" in t:  # the pasted document is filled in at run time; screen it now so the contract shows it
+                t = str(wc.inputs.get("user_text", ""))
             if t and doc_tools.screen_injection(t):
                 issues.append(f"step {st.get('step_id')}: document contains instructions aimed at agents; treated as data only")
     # a destination is approvable only if the USER supplied it (message or form), and not only inside text

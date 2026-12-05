@@ -175,6 +175,23 @@ async def fake_json(system: str, user: str, **kw):
         return {}
     if "Extract parameters" in system:
         return {}
+    if "extract fields from documents" in system and "SUNRISE MUTUAL" in user:  # plain language read of a claim letter
+        q = {"claim_decision": "Your claim is partially approved", "deductible": "Your deductible for this claim is $1,000",
+             "appeal_deadline": "file an appeal within 60 days of the date of this letter",
+             "documents_needed": "a plumber's report, photos of the damage, and repair invoices",
+             "approved_amount": "Approved amount after deductible: $3,250"}
+        return {"doc_type": "insurance claim decision letter",
+                "fields": {k: {"value": v, "page": 1, "quote": v} for k, v in q.items()} | {"made_up_field": {"value": "x", "page": 1, "quote": "not in the letter"}}}
+    if "Designer" in system and "security deposit" in user.lower():
+        return {"archetype": "compute", "name": "Deposit Deadline", "tagline": "California deposit return deadline",
+                "rationale": "date arithmetic", "method": "move out date plus 21 days", "output_fields": ["deadline"]}
+    if "Examiner" in system and "calculator" in system:
+        return {"input_keys": ["move_out_date"], "reference": DEADLINE_CODE, "tests": [
+            {"inputs": {"move_out_date": d}, "expected": {"deadline": e}} for d, e in
+            [("2026-11-20", "2026-12-11"), ("2026-12-20", "2027-01-10"), ("2028-02-10", "2028-03-02"), ("2026-02-07", "2026-02-28"),
+             ("2027-12-31", "2028-01-21"), ("2026-06-30", "2026-07-21"), ("not a date", None), ("2024-02-08", "2024-02-29")]]}
+    if "Fill the input keys" in system:
+        return {"move_out_date": "2026-11-20"}
     if "extract fields from documents" in system:  # general parser: only finds the policy id in ACME layouts
         m = re.search(r"POLICY[-ID:]*\s*:*\s*(AMP-[\w-]+)", user)
         return {"doc_type": "ACME schedule of benefits",
@@ -207,7 +224,20 @@ async def fake_json(system: str, user: str, **kw):
     return {}
 
 
+DEADLINE_CODE = """
+import datetime
+def run(inputs):
+    try:
+        d = datetime.date.fromisoformat(str(inputs.get("move_out_date")))
+    except Exception:
+        return {"deadline": None}
+    return {"deadline": (d + datetime.timedelta(days=21)).isoformat()}
+"""
+
+
 async def fake_text(system: str, user: str, **kw):
+    if "Builder" in system and "Dates as 'YYYY-MM-DD'" in system:
+        return DEADLINE_CODE
     if "Builder" in system:
         if "Current version to improve on" in user:
             return V2_CODE

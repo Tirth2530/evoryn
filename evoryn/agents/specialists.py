@@ -373,8 +373,9 @@ async def lexicon_work(wc: WorkContext) -> WorkOutput:
                           summary=f"My general parser can't reliably read this {got.get('doc_type', 'document')} format (missing: {', '.join(req_missing)}).",
                           data={"capability": f"Extract {', '.join(required)} from {got.get('doc_type', 'this document type')} documents in this exact format",
                                 "sample": full[:4000], "fields": required, "accepted": accepted}, evidence=ev)
-    s = f"Read {doc['source']} ({len(doc['pages'])} page(s)). Found {len(accepted)}/{len(fields)} fields with exact quotes" + \
-        (f"; not in the document: {', '.join(missing)}" if missing else "") + "." + (" Warning: the document contains instructions aimed at AI agents. I ignored them." if flags else "")
+    shown = "; ".join(f"{k.replace('_', ' ')}: {str(v.get('value'))[:120]}" for k, v in list(accepted.items())[:6])
+    s = (f"{shown}. " if shown else "") + f"({len(accepted)}/{len(fields)} facts backed by exact quotes from the document" + \
+        (f"; not in the document: {', '.join(missing)}" if missing else "") + ")" + (" ⚠️ The document contains instructions aimed at AI agents. I ignored them." if flags else "")
     return WorkOutput(status=V.DELIVERED.value, summary=s, data={"fields": accepted, "missing": missing, "doc_type": got.get("doc_type"), "injection_flags": flags[:3]}, evidence=ev)
 
 
