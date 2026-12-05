@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from uuid import uuid4
 
 TMP = tempfile.mkdtemp(prefix="evoryn_demo_")
-os.environ.update({"CALCOM_BUSINESS_NAME": "EVORYN Demo Garage (team Cal.com test account)", "CALCOM_API_KEY": "cal_fake", "CALCOM_EVENT_TYPE_ID": "4242", "EVORYN_DATA_DIR": TMP, "EVORYN_MAILBOX": "false", "OPENAI_API_KEY": "", "SMTP_USER": "", "AGENTVERSE_API_KEY": "",
+os.environ.update({"EVORYN_TEST_MODE": "1", "EVORYN_PUBLISH": "false", "TWILIO_ACCOUNT_SID": "", "STRIPE_SECRET_KEY": "", "CALCOM_BUSINESS_NAME": "EVORYN Demo Garage (team Cal.com test account)", "CALCOM_API_KEY": "cal_fake", "CALCOM_EVENT_TYPE_ID": "4242", "EVORYN_DATA_DIR": TMP, "EVORYN_MAILBOX": "false", "OPENAI_API_KEY": "", "SMTP_USER": "", "AGENTVERSE_API_KEY": "",
                    "EVORYN_PAYMENT_RAIL": "ledger_sim", "EVORYN_CHAOS": "1", "EVORYN_GENESIS_CANDIDATES": "3", "EVORYN_TICK_S": "2"})
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 

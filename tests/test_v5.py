@@ -13,7 +13,7 @@ import sys
 import tempfile
 
 DATA = tempfile.mkdtemp(prefix="evoryn_v5_")
-os.environ.update({"EVORYN_DATA_DIR": DATA, "EVORYN_PAYMENT_RAIL": "auto", "STRIPE_SECRET_KEY": "", "EVORYN_OWNER_ADDRESS": "agent1qowner",
+os.environ.update({"EVORYN_TEST_MODE": "1", "AGENTVERSE_API_KEY": "", "EVORYN_MAILBOX": "false", "EVORYN_PUBLISH": "false", "OPENAI_API_KEY": "", "SMTP_USER": "", "TWILIO_ACCOUNT_SID": "", "EVORYN_DATA_DIR": DATA, "EVORYN_PAYMENT_RAIL": "auto", "STRIPE_SECRET_KEY": "", "EVORYN_OWNER_ADDRESS": "agent1qowner",
                    "CALCOM_API_KEY": "cal_fake", "CALCOM_EVENT_TYPE_ID": "4242", "CALCOM_BUSINESS_NAME": "EVORYN Demo Garage (team test account)",
                    "EVORYN_DASHBOARD_TOKEN": "tk", "EVORYN_NETWORK": "testnet", "OPENAI_API_KEY": "", "EVORYN_USER_FEE_FET": "1"})
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

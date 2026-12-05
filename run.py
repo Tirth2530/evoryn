@@ -71,17 +71,35 @@ async def _payment_sweep():
         await asyncio.sleep(float(config.env("EVORYN_SWEEP_S", "120")))
 
 
+async def _fund_agents(agents):
+    """Testnet only: give every agent wallet a little test FET so its Almanac contract registration succeeds.
+    Staggered, because the faucet rate limits. Mailbox delivery works without this (Almanac API registration)."""
+    if config.NETWORK != "testnet":
+        return
+    log = logging.getLogger("evoryn")
+    for a in agents:
+        addr = str(a.wallet.address())
+        try:
+            if 0 <= await chain.balance_fet(addr) < 0.5:
+                ok = await chain.faucet(addr)
+                log.info(f"faucet {'ok' if ok else 'failed'} for {a.spec.name}")
+        except Exception as e:
+            log.info(f"faucet skipped for {a.spec.name}: {e}")
+        await asyncio.sleep(4)
+
+
 def background_tasks(agents) -> list[asyncio.Task]:
     """Schedulers run as plain asyncio tasks so they don't depend on uAgents startup hooks (which wait on network)."""
     core = agents[0]
     return [asyncio.create_task(core.background()), asyncio.create_task(_health_loop()), asyncio.create_task(_treasury_check()),
-            asyncio.create_task(_payment_sweep())]
+            asyncio.create_task(_payment_sweep()), asyncio.create_task(_fund_agents(agents))]
 
 
 async def main():
     probs = config.production_problems()
-    if probs and config.flag("EVORYN_PUBLISH", False):
-        print("Refusing to publish:\n  - " + "\n  - ".join(probs))
+    blocking = config.blocking_problems()
+    if blocking and config.flag("EVORYN_PUBLISH", False):
+        print("Refusing to publish:\n  - " + "\n  - ".join(blocking))
         sys.exit(2)
     for p in probs:
         logging.getLogger("evoryn").warning(f"not production safe: {p}")

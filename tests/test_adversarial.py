@@ -6,7 +6,7 @@ import os
 import sys
 import tempfile
 
-os.environ.update({"EVORYN_DATA_DIR": tempfile.mkdtemp(prefix="evoryn_adv_"), "EVORYN_PAYMENT_RAIL": "ledger_sim"})
+os.environ.update({"EVORYN_TEST_MODE": "1", "AGENTVERSE_API_KEY": "", "EVORYN_MAILBOX": "false", "EVORYN_PUBLISH": "false", "OPENAI_API_KEY": "", "SMTP_USER": "", "TWILIO_ACCOUNT_SID": "", "EVORYN_DATA_DIR": tempfile.mkdtemp(prefix="evoryn_adv_"), "EVORYN_PAYMENT_RAIL": "ledger_sim"})
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from evoryn import store  # noqa: E402

@@ -232,6 +232,8 @@ class EvorynCore(EvoAgent):
     # ------------------------------------------------------------------ chat entry
 
     async def on_chat(self, ctx: Context, sender: str, msg: ChatMessage):
+        ctx.logger.info(f"chat from {sender}" + ("" if config.env("EVORYN_OWNER_ADDRESS") else
+                                                  "  <- put this in EVORYN_OWNER_ADDRESS if it's you"))
         selection = None
         for c in msg.content:
             if isinstance(c, MetadataContent):

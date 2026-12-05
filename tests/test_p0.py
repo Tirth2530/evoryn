@@ -13,7 +13,7 @@ import textwrap
 import time
 
 DATA = tempfile.mkdtemp(prefix="evoryn_p0_")
-os.environ.update({"EVORYN_DATA_DIR": DATA, "EVORYN_PAYMENT_RAIL": "auto", "STRIPE_SECRET_KEY": "", "EVORYN_OWNER_ADDRESS": "agent1qowner"})
+os.environ.update({"EVORYN_TEST_MODE": "1", "AGENTVERSE_API_KEY": "", "EVORYN_MAILBOX": "false", "EVORYN_PUBLISH": "false", "OPENAI_API_KEY": "", "SMTP_USER": "", "TWILIO_ACCOUNT_SID": "", "EVORYN_DATA_DIR": DATA, "EVORYN_PAYMENT_RAIL": "auto", "STRIPE_SECRET_KEY": "", "EVORYN_OWNER_ADDRESS": "agent1qowner"})
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 

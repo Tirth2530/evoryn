@@ -10,7 +10,7 @@ import sys
 import tempfile
 import threading
 
-os.environ.update({"EVORYN_DATA_DIR": tempfile.mkdtemp(prefix="evoryn_v2_"), "EVORYN_PAYMENT_RAIL": "auto", "STRIPE_SECRET_KEY": "",
+os.environ.update({"EVORYN_TEST_MODE": "1", "AGENTVERSE_API_KEY": "", "EVORYN_MAILBOX": "false", "EVORYN_PUBLISH": "false", "OPENAI_API_KEY": "", "SMTP_USER": "", "TWILIO_ACCOUNT_SID": "", "EVORYN_DATA_DIR": tempfile.mkdtemp(prefix="evoryn_v2_"), "EVORYN_PAYMENT_RAIL": "auto", "STRIPE_SECRET_KEY": "",
                    "EVORYN_DASHBOARD_TOKEN": "test-token"})
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 

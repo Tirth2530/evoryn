@@ -304,7 +304,8 @@ class EvoAgent:
         readme_path.write_text(build_readme(spec, address))
         kwargs: dict[str, Any] = dict(
             name=spec.name[:32], seed=seed, mailbox=use_mailbox, readme_path=str(readme_path),
-            description=spec.tagline[:300], publish_agent_details=True, handle_messages_concurrently=True,
+            description=spec.tagline[:300], publish_agent_details=not config.flag("EVORYN_TEST_MODE", False),
+            handle_messages_concurrently=True, network="testnet" if config.NETWORK == "testnet" else "mainnet",
             enable_agent_inspector=False, report_events=False,
             metadata={"evoryn_skill": spec.skill, "evoryn_version": spec.version, "generated": str(spec.generated)},
         )

@@ -95,8 +95,8 @@ def production_problems() -> list[str]:
         probs.append("EVORYN_SEED_PREFIX is the default or too short: agent keys would be guessable")
     if flag("EVORYN_PUBLISH", False) and not AGENTVERSE_API_KEY:
         probs.append("EVORYN_PUBLISH is on but AGENTVERSE_API_KEY is missing")
-    if not env("EVORYN_OWNER_ADDRESS"):
-        probs.append("EVORYN_OWNER_ADDRESS is not set: connected accounts would have no owner")
+    if not env("EVORYN_OWNER_ADDRESS") and (env("SMTP_USER") or env("TWILIO_ACCOUNT_SID")):
+        probs.append("EVORYN_OWNER_ADDRESS is not set: connected email/phone accounts stay unusable (fails closed) until it is")
     if env("EVORYN_DASHBOARD_HOST", "127.0.0.1") not in {"127.0.0.1", "localhost"} and not env("EVORYN_DASHBOARD_TOKEN"):
         probs.append("dashboard exposed beyond localhost without an explicit token")
     if flag("EVORYN_CHAOS", False):
@@ -109,3 +109,12 @@ def production_problems() -> list[str]:
     if k and len(k) < 32:
         probs.append("EVORYN_GRANT_KEY shorter than 32 characters")
     return probs
+
+
+SOFT_PROBLEMS = ("EVORYN_OWNER_ADDRESS is not set",)
+
+
+def blocking_problems() -> list[str]:
+    """The subset that must stop publishing. A missing owner fails closed (nobody can use the connected accounts),
+    so it is reported but does not block: you need to publish once to learn your ASI:One address."""
+    return [p for p in production_problems() if not p.startswith(SOFT_PROBLEMS)]
