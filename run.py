@@ -94,10 +94,10 @@ async def _fund_agents(agents):
 
 
 async def _agentverse_refresh(agents):
-    """Agentverse's dashboard keeps the status it saw at the moment an agent registered. On startup that moment is
-    often a beat before the Almanac marks the agent active, so the dashboard says 'Inactive' while the agent is in
-    fact reachable. Re-register once everything has settled, then every 15 minutes, so the dashboard stays right.
-    Also removes agents this deployment doesn't run (an integration is off), so nothing dead is listed."""
+    """Keeps the Agentverse listing honest. The listing's Active flag can stay 'inactive' for agents that the Almanac
+    already shows as live and reachable. After startup settles, read the public listing, and for any agent it still
+    shows inactive, re-announce it to the Almanac and re-publish it to Agentverse. Repeat every 45 s until all are
+    active, then check every 15 minutes. Also removes agents this deployment doesn't run, so nothing dead is listed."""
     if not (config.AGENTVERSE_API_KEY and config.USE_MAILBOX and config.flag("EVORYN_PUBLISH", False)):
         return
     log = logging.getLogger("evoryn")
@@ -115,23 +115,63 @@ async def _agentverse_refresh(agents):
                 log.info(f"removed {s.name} from Agentverse (needs {' or '.join(INTEGRATIONS.get(s.skill, ()))}): {'ok' if r.success else r.detail}")
             except Exception as e:
                 log.info(f"could not remove {s.name} from Agentverse: {e}")
-    # Agentverse only shows a limited number of an account's agents as Active / ASI Available (on the Basic plan we
-    # see the 5 most recently registered). Register the ones that matter for ASI:One last, so they hold those slots.
-    # EVORYN itself goes very last: it is the one ASI:One talks to. The rest still receive work through the Almanac.
+    # Most important last (EVORYN is the one ASI:One talks to), so it is published freshest.
     prio = [x.strip() for x in config.env("EVORYN_AV_PRIORITY", "booker,scholar,verifier,treasurer,evoryn").split(",") if x.strip()]
     rank = {k: i for i, k in enumerate(prio)}
     ordered = sorted(agents, key=lambda a: rank.get(a.skill, -1))
-    await asyncio.sleep(75)
-    while True:
-        ok = 0
-        for a in ordered:
+    total = len(ordered)
+
+    async def push(batch):
+        # Tell the Almanac again that the agent is live, then re-publish it to Agentverse so the listing re-reads it.
+        for a in batch:
             try:
-                ok += bool(await a.register_on_agentverse())
+                await a.agent._update_agent_status(True)
+            except Exception:
+                pass
+            try:
+                await a.register_on_agentverse()
             except Exception:
                 pass
             await asyncio.sleep(1.5)
-        log.info(f"Agentverse status refreshed for {ok}/{len(agents)} agents")
-        await asyncio.sleep(900)
+
+    await asyncio.sleep(75)
+    rounds = 0
+    while True:
+        status = await _listing_status([a.address for a in ordered])
+        if status is None:  # couldn't read the listing: fall back to re-publishing everyone
+            await push(ordered)
+            log.info(f"Agentverse status refreshed for {total} agents (listing not readable)")
+            await asyncio.sleep(900)
+            continue
+        stale = [a for a in ordered if status.get(a.address) != "active"]
+        if not stale:
+            if rounds:
+                log.info(f"Agentverse shows all {total}/{total} agents active")
+            rounds = 0
+            await asyncio.sleep(900)
+            continue
+        rounds += 1
+        log.info(f"Agentverse shows {total - len(stale)}/{total} active; re-publishing {', '.join(a.spec.name for a in stale)}")
+        await push(stale)
+        # Check again soon while things are still converging, then back off to the normal 15 minute rhythm.
+        await asyncio.sleep(45 if rounds <= 6 else 900)
+
+
+async def _listing_status(addresses: list[str]) -> dict[str, str] | None:
+    """Reads the public Agentverse listing (the same data the My Agents page shows). Returns address -> status."""
+    import aiohttp
+
+    want = set(addresses)
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as s:
+            async with s.post("https://agentverse.ai/v1/search/agents",
+                              json={"search_text": "EVORYN", "limit": 100}) as r:
+                if r.status != 200:
+                    return None
+                data = await r.json()
+        return {x["address"]: x.get("status", "") for x in data.get("agents", []) if x.get("address") in want}
+    except Exception:
+        return None
 
 
 def background_tasks(agents) -> list[asyncio.Task]:
