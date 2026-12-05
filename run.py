@@ -159,18 +159,18 @@ async def _agentverse_refresh(agents):
 
 async def _listing_status(addresses: list[str]) -> dict[str, str] | None:
     """Reads the public Agentverse listing (the same data the My Agents page shows). Returns address -> status."""
-    import aiohttp
+    import httpx  # httpx ships its own CA bundle; aiohttp on a fresh macOS Python can't verify TLS
 
     want = set(addresses)
     try:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as s:
-            async with s.post("https://agentverse.ai/v1/search/agents",
-                              json={"search_text": "EVORYN", "limit": 100}) as r:
-                if r.status != 200:
-                    return None
-                data = await r.json()
-        return {x["address"]: x.get("status", "") for x in data.get("agents", []) if x.get("address") in want}
-    except Exception:
+        async with httpx.AsyncClient(timeout=20) as c:
+            r = await c.post("https://agentverse.ai/v1/search/agents", json={"search_text": "EVORYN", "limit": 100})
+        if r.status_code != 200:
+            logging.getLogger("evoryn").debug(f"listing read failed: HTTP {r.status_code}")
+            return None
+        return {x["address"]: x.get("status", "") for x in r.json().get("agents", []) if x.get("address") in want}
+    except Exception as e:
+        logging.getLogger("evoryn").debug(f"listing read failed: {e}")
         return None
 
 
