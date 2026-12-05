@@ -543,7 +543,19 @@ class EvorynCore(EvoAgent):
                                   "name for a name). If the user says something doesn't exist or isn't available, use null "
                                   "for it; never put a sentence where a value belongs.",
                                   f"Fields: {json.dumps(fields)}\nReply: {text}") if llm.available() else {}
-        await self._on_selection(ctx, sender, {"action": "details", "job_id": sess["job_id"], **(got or {})}, sess)
+        got = got if isinstance(got, dict) else {}
+        names = {f.get("name") for f in fields if isinstance(f, dict)}
+        if not any(got.get(n) not in (None, "") for n in names):
+            # Not an answer to the open question: it's a new request. Drop the half-finished draft and handle it fresh.
+            if job:
+                store.save_job(sess["job_id"], sender, JobStatus.CANCELLED.value, job["contract"])
+            sess["stage"] = "idle"
+            store.set_session(sender, sess)
+            intent = memory.detect(text)
+            if intent:
+                return await self._memory(ctx, sender, intent, text, sess)
+            return await self._plan(ctx, sender, text)
+        await self._on_selection(ctx, sender, {"action": "details", "job_id": sess["job_id"], **got}, sess)
 
     # ------------------------------------------------------------------ card actions
 
