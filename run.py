@@ -115,10 +115,16 @@ async def _agentverse_refresh(agents):
                 log.info(f"removed {s.name} from Agentverse (needs {' or '.join(INTEGRATIONS.get(s.skill, ()))}): {'ok' if r.success else r.detail}")
             except Exception as e:
                 log.info(f"could not remove {s.name} from Agentverse: {e}")
+    # Agentverse only shows a limited number of an account's agents as Active / ASI Available (on the Basic plan we
+    # see the 5 most recently registered). Register the ones that matter for ASI:One last, so they hold those slots.
+    # EVORYN itself goes very last: it is the one ASI:One talks to. The rest still receive work through the Almanac.
+    prio = [x.strip() for x in config.env("EVORYN_AV_PRIORITY", "booker,scholar,verifier,treasurer,evoryn").split(",") if x.strip()]
+    rank = {k: i for i, k in enumerate(prio)}
+    ordered = sorted(agents, key=lambda a: rank.get(a.skill, -1))
     await asyncio.sleep(75)
     while True:
         ok = 0
-        for a in agents:
+        for a in ordered:
             try:
                 ok += bool(await a.register_on_agentverse())
             except Exception:
