@@ -51,6 +51,26 @@ def _extract_json(text: str) -> Any:
     return json.loads(text[start:])
 
 
+async def _create(client, kwargs: dict) -> Any:
+    """Newer reasoning models reject `temperature` and want `max_completion_tokens` instead of `max_tokens`.
+    Try the request as written, then drop/rename whatever the API says it doesn't support."""
+    kw = dict(kwargs)
+    for _ in range(3):
+        try:
+            return await client.chat.completions.create(**kw)
+        except Exception as e:
+            msg = str(e).lower()
+            if "max_tokens" in msg and "max_tokens" in kw:
+                kw["max_completion_tokens"] = kw.pop("max_tokens")
+            elif "temperature" in msg and "temperature" in kw:
+                kw.pop("temperature")
+            elif "response_format" in msg and "response_format" in kw:
+                kw.pop("response_format")
+            else:
+                raise
+    return await client.chat.completions.create(**kw)
+
+
 async def json_call(system: str, user: str, temperature: float = 0.2, max_tokens: int = 2500) -> Any:
     client, _ = _clients()
     kwargs: dict[str, Any] = dict(
@@ -62,18 +82,18 @@ async def json_call(system: str, user: str, temperature: float = 0.2, max_tokens
     )
     if config.LLM_PROVIDER != "asi1":
         kwargs["response_format"] = {"type": "json_object"}
-    resp = await client.chat.completions.create(**kwargs)
+    resp = await _create(client, kwargs)
     return _extract_json(resp.choices[0].message.content or "{}")
 
 
 async def text_call(system: str, user: str, temperature: float = 0.4, max_tokens: int = 1200) -> str:
     client, _ = _clients()
-    resp = await client.chat.completions.create(
+    resp = await _create(client, dict(
         model=_model(),
         messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
         temperature=temperature,
         max_tokens=max_tokens,
-    )
+    ))
     return (resp.choices[0].message.content or "").strip()
 
 

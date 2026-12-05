@@ -39,8 +39,8 @@ NETWORK = env("EVORYN_NETWORK", "testnet")
 # Reasoning engine
 LLM_PROVIDER = env("LLM_PROVIDER", "openai")  # openai | asi1
 OPENAI_API_KEY = env("OPENAI_API_KEY")
-OPENAI_MODEL = env("OPENAI_MODEL", "gpt-4.1-mini")
-OPENAI_SEARCH_MODEL = env("OPENAI_SEARCH_MODEL", "gpt-4.1-mini")
+OPENAI_MODEL = env("OPENAI_MODEL", "gpt-6.2-sol")
+OPENAI_SEARCH_MODEL = env("OPENAI_SEARCH_MODEL", "gpt-6.2-sol")
 ASI1_API_KEY = env("ASI1_API_KEY")
 ASI1_MODEL = env("ASI1_MODEL", "asi1-mini")
 
