@@ -71,6 +71,15 @@ EvidenceKind = Literal[
 ]
 
 
+class EvidenceCheck(str, Enum):
+    """Verifier outcome for one piece of evidence. Only CONFIRMED counts as provider confirmation."""
+
+    CONFIRMED = "confirmed"      # independently read back from the provider / chain / registry API
+    UNCONFIRMED = "unconfirmed"  # plausible but could not be checked (fail closed: does not count)
+    FAILED = "failed"            # checked and contradicted
+    SIMULATED = "simulated"      # sandbox provider: real state change in our sandbox, never a real world claim
+
+
 class Evidence(BaseModel):
     """Something a verifier can check without trusting agent prose."""
 
@@ -79,18 +88,63 @@ class Evidence(BaseModel):
     ref: str  # provider id: message id, call sid, url, tx hash, file path...
     detail: dict[str, Any] = Field(default_factory=dict)
     simulated: bool = False  # sandbox providers are always labeled
-    verified: bool | None = None
+    check: str | None = None  # EvidenceCheck value set by the Verifier
+    verified: bool | None = None  # kept for v1 compatibility: check == confirmed
     verified_note: str = ""
+
+
+class PaymentState(str, Enum):
+    NONE = "none"
+    RESERVED = "reserved"
+    SETTLED_ONCHAIN = "settled_onchain"      # chain readback confirmed recipient, amount, success
+    SETTLED_TEST = "settled_test"            # Stripe TEST mode intent read back as succeeded (test money, labeled)
+    SETTLED_SIMULATED = "settled_simulated"  # labeled simulation, never counted as settled FET
+    RELEASED = "released"
+    FAILED = "failed"
+
+
+class Claims(BaseModel):
+    """Four independent claims about a task. Never collapse them into one 'done'."""
+
+    executed: bool = False            # the agent performed the action (tool call returned)
+    provider_confirmed: bool = False  # an external system acknowledged it, checked by the Verifier
+    outcome_verified: bool = False    # the step's machine checkable criteria evaluated true
+    payment: str = PaymentState.NONE.value
+    simulated: bool = False           # at least part of the evidence is sandbox
+    notes: list[str] = Field(default_factory=list)
+
+
+class Criterion(BaseModel):
+    """Machine checkable acceptance criterion, evaluated deterministically by the Outcome Judge.
+
+    type=evidence: count evidence of `kind` whose check is in `states` (default confirmed) >= `min`
+    type=field:    value at dotted `path` in task data exists / is truthy
+    type=number:   numeric value at `path` compared with `op` (<,<=,>,>=,==) against `value`
+    type=count:    len(value at `path`) compared with `op` against `value`
+    type=text:     str(value at `path`) contains `value` (case insensitive)
+    type=status:   task status in `value` (list)
+    """
+
+    type: Literal["evidence", "field", "number", "count", "text", "status"]
+    description: str = ""
+    kind: str | None = None
+    states: list[str] | None = None
+    min: int = 1
+    path: str | None = None
+    op: str | None = None
+    value: Any = None
 
 
 class PlanStep(BaseModel):
     step_id: str
-    skill: str  # specialist skill id (or "genesis:<capability>")
+    skill: str = ""  # specialist skill id (or "genesis:<capability>"); empty when capability is set
+    capability: str | None = None  # let the market pick: agents bid for this capability tag
     goal: str
     inputs: dict[str, Any] = Field(default_factory=dict)
     depends_on: list[str] = Field(default_factory=list)
     external_action: str | None = None  # e.g. "send email to x@y.com" (needs approval)
     max_price_fet: float = 0.0
+    criteria: list[Criterion] = Field(default_factory=list)
 
 
 class SuccessCriterion(BaseModel):
@@ -111,6 +165,40 @@ class OutcomeContract(BaseModel):
     plan: list[PlanStep] = Field(default_factory=list)
     missing_info: list[dict[str, str]] = Field(default_factory=list)  # [{name,label,kind}]
     status: JobStatus = JobStatus.DRAFT
+
+
+class Proposal(BaseModel):
+    skill: str
+    price_fet: float
+    eta_s: float
+    confidence: float
+    reputation: float = 0.5
+    accepts: bool = True
+    note: str = ""
+    score: float = 0.0
+
+
+class Commitment(BaseModel):
+    commitment_id: str = Field(default_factory=lambda: new_id("cmt"))
+    user: str
+    kind: Literal["time", "monitor"]
+    goal: str
+    next_at: float | None = None  # epoch seconds for time triggers / next check for monitors
+    interval_s: float | None = None
+    monitor_skill: str | None = None
+    monitor_inputs: dict[str, Any] = Field(default_factory=dict)
+    condition: list[Criterion] = Field(default_factory=list)
+    status: Literal["active", "fired", "cancelled"] = "active"
+
+
+class AgentVersion(BaseModel):
+    skill: str
+    version: int
+    archetype: str
+    status: Literal["active", "candidate", "rejected", "retired"]
+    score: dict[str, Any] = Field(default_factory=dict)
+    code_sha256: str = ""
+    parent: int | None = None
 
 
 class CapabilityManifest(BaseModel):
@@ -134,7 +222,7 @@ class PaymentRecord(BaseModel):
     payee: str
     amount_fet: float
     rail: str
-    state: Literal["reserved", "requested", "committed", "settled", "released", "failed"]
+    state: str  # PaymentState value (plus "payment_pending" while the protocol is in flight)
     tx_ref: str = ""
     verified_settlement: bool = False
     note: str = ""
@@ -182,6 +270,34 @@ class SettlementAck(Model):
     task_id: str
     accepted: bool
     note: str = ""
+
+
+class CallForProposals(Model):
+    cfp_id: str
+    job_id: str
+    capability: str
+    goal: str
+    max_price_fet: float = 0.0
+    buyer: str = ""
+
+
+class ProposalMsg(Model):
+    cfp_id: str
+    skill: str
+    price_fet: float
+    eta_s: float
+    confidence: float
+    accepts: bool = True
+    note: str = ""
+
+
+class SettlementDue(Model):
+    """Treasurer to seller: work verified, invoice me with AgentPaymentProtocol RequestPayment now."""
+
+    hold_id: str
+    job_id: str
+    amount_fet: float
+    task_id: str = ""
 
 
 class HealthPing(Model):

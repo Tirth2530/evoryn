@@ -123,8 +123,8 @@ def outcome_receipt(job_id: str, outcome: str, verified: list[str], pending: lis
     if blocked:
         children.append(SectionNode(type="section", title=f"Blocked ({len(blocked)})",
                                     children=[ListNode(type="list", items=bullet_list(blocked, "blocked"))]))
-    money = (f"Settled {spend.get('settled', 0):g} FET  ·  Released {spend.get('released', 0):g} FET  ·  "
-             f"Rail: {spend.get('rail', 'n/a')}")
+    money = (f"On chain {spend.get('settled_onchain', 0):g} FET  ·  Stripe test {spend.get('settled_test', 0):g}  ·  "
+             f"Simulated {spend.get('settled_simulated', 0):g}  ·  Released {spend.get('released', 0):g}  ·  Rail: {spend.get('rail', 'n/a')}")
     children.append(SectionNode(type="section", title="Money", children=[TextNode(type="text", value=money, style="muted")]))
     if simulated:
         children.append(TextNode(type="text", value="Sandbox (labeled): " + _short(", ".join(simulated), 200), style="muted"))

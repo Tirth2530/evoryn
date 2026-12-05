@@ -55,9 +55,16 @@ async def faucet(address: str) -> bool:
 
 
 def pick_rail(payer_balance: float, amount: float) -> str:
+    """fet_testnet when the treasury can pay on chain, else Stripe TEST mode when a test key exists, else labeled sim."""
+    from . import stripe_rail
+
     if config.PAYMENT_RAIL in {"fet_testnet", "ledger_sim"}:
         return config.PAYMENT_RAIL
-    return "fet_testnet" if payer_balance >= amount + 0.01 else "ledger_sim"
+    if config.PAYMENT_RAIL == "stripe_test":
+        return "stripe_test" if stripe_rail.available() else "ledger_sim"
+    if payer_balance >= amount + 0.01:
+        return "fet_testnet"
+    return "stripe_test" if stripe_rail.available() else "ledger_sim"
 
 
 async def transfer(wallet, to_address: str, amount_fet: float, memo: str) -> dict:
@@ -99,7 +106,9 @@ def sim_tx(payer: str, payee: str, amount: float, task_id: str) -> str:
 
 
 def explorer_url(tx_hash: str) -> str:
-    if tx_hash.startswith("SIM-"):
+    if tx_hash.startswith("SIM-") or not tx_hash or tx_hash == "none":
         return ""
+    if tx_hash.startswith("pi_"):
+        return f"https://dashboard.stripe.com/test/payments/{tx_hash}"
     base = "https://explore-dorado.fetch.ai" if config.NETWORK == "testnet" else "https://www.mintscan.io/fetchai"
     return f"{base}/transactions/{tx_hash}"

@@ -14,6 +14,7 @@ from .. import config, llm
 from ..base import AgentSpec, WorkContext, WorkOutput
 from ..contracts import Evidence, TaskStatus
 from ..tools import doc_tools, sandbox, web_tools
+from ..runtime import deterministic_message_id, external_once
 from .common import (
     approved,
     caps,
@@ -84,7 +85,7 @@ async def breachwatch_work(wc: WorkContext) -> WorkOutput:
     res = await web_tools.email_breaches(email)
     names = res.get("breaches", [])
     ev = [Evidence(kind="breach_api", ref=f"https://api.xposedornot.com/v1/check-email/{email}",
-                   detail={"status": res.get("status"), "count": len(names)})]
+                   detail={"status": res.get("status"), "count": len(names), "email": email})]
     data = {"email": email, "breaches": names}
     if wc.inputs.get("password"):
         n = await web_tools.password_pwned_count(wc.inputs["password"])
@@ -187,8 +188,8 @@ async def chronos_work(wc: WorkContext) -> WorkOutput:
     if to and caps()["email_send"] and approved(wc.job_id, to):
         from ..tools import email_tools
 
-        sent = await email_tools.send_email(to, f"Calendar: {p['title']}", f"{p['title']}\n{start:%a %b %d, %I:%M %p}\n\n{p.get('description') or ''}\n\nOpen the attached invite to add it.",
-                                            attachments=[("invite.ics", ics.encode(), "text/calendar")])
+        sent = await external_once(wc.idem, f"invite:{to}", lambda: email_tools.send_email(to, f"Calendar: {p['title']}", f"{p['title']}\n{start:%a %b %d, %I:%M %p}\n\n{p.get('description') or ''}\n\nOpen the attached invite to add it.",
+                                            attachments=[("invite.ics", ics.encode(), "text/calendar")]))
         ev.append(Evidence(kind="email_sent", ref=sent["message_id"], detail={"to": to, "refused": sent["refused"]}))
     s = f"Calendar event ready: {p['title']} at {start:%a %b %d %I:%M %p}." + (f" Invite emailed to {to}." if sent else "")
     return WorkOutput(status=V.DELIVERED.value, summary=s, data={"uid": uid, "ics_path": path, "emailed": bool(sent)}, evidence=ev)
@@ -223,7 +224,7 @@ async def courier_work(wc: WorkContext) -> WorkOutput:
             return not_configured("SMS", "TWILIO_*")
         from ..tools import twilio_tools
 
-        r = await twilio_tools.send_sms(str(to), body)
+        r = await external_once(wc.idem, f"sms:{to}", lambda: twilio_tools.send_sms(str(to), body))
         return WorkOutput(status=V.DELIVERED.value, summary=f"Text sent to {to}.", data={"sid": r["sid"], "body": body},
                           evidence=[Evidence(kind="sms_sent", ref=r["sid"], detail={"to": to})])
     if not caps()["email_send"]:
@@ -231,7 +232,14 @@ async def courier_work(wc: WorkContext) -> WorkOutput:
     from ..tools import email_tools
 
     subject = p.get("subject") or (await llm.text_call("Write a 6 to 9 word email subject. No quotes.", body))[:120]
-    r = await email_tools.send_email(str(to), subject, body)
+    mid = deterministic_message_id(f"{wc.idem}-{abs(hash(str(to))) % 10**6}")
+
+    async def _reconcile():
+        if caps()["email_read"] and await email_tools.find_sent(mid):
+            return {"message_id": mid, "to": to, "subject": subject, "refused": {}}
+        return None
+
+    r = await external_once(wc.idem, f"email:{to}", lambda: email_tools.send_email(str(to), subject, body, message_id=mid), _reconcile)
     return WorkOutput(status=V.AWAITING_EXTERNAL.value if wc.inputs.get("expects_reply") else V.DELIVERED.value,
                       summary=f"Email sent to {to}: \"{subject}\"" + (" Waiting for their reply." if wc.inputs.get("expects_reply") else ""),
                       data={"message_id": r["message_id"], "subject": subject, "body": body},
@@ -268,7 +276,7 @@ async def caller_work(wc: WorkContext) -> WorkOutput:
     who = p.get("on_behalf_of") or "my client"
     intro = (f"Hi, this is EVORYN, an AI assistant calling on behalf of {who}. This call is recorded so I can pass your answers on. "
              f"I'm calling about {p.get('purpose') or wc.task.goal}. After each beep, please answer.")
-    call = await twilio_tools.place_call(str(to), intro, qs)
+    call = await external_once(wc.idem, f"call:{to}", lambda: twilio_tools.place_call(str(to), intro, qs))
     ev = [Evidence(kind="call_completed", ref=call["sid"], detail={"to": to, "status": call["status"], "recordings": [r["sid"] for r in call["recordings"]]})]
     if call["status"] != "completed":
         return WorkOutput(status=V.AWAITING_EXTERNAL.value, summary=f"Called {to} but the call ended as '{call['status']}'. I'll mark it as waiting.",
@@ -611,3 +619,42 @@ LEDGERLY = AgentSpec(
 
 SPECIALISTS: list[AgentSpec] = [SENTINEL, BREACHWATCH, VOYAGER, CHRONOS, COURIER, CALLER, LEXICON, SCHOLAR, SHIELD,
                                 MARKET, PRICESCOUT, LOCUS, BROKER, ADVOCATE, LEDGERLY]
+
+
+# --------------------------------------------------------------------------- market capabilities and evidence requirements
+# Tags decide who bids on what; criteria are machine checked on every task the agent sells (Outcome Judge).
+
+def _ev(kind: str, states=None, mn: int = 1, d: str = "") -> dict:
+    return {"type": "evidence", "kind": kind, "states": states or ["confirmed"], "min": mn, "description": d or f"{mn}+ {kind} confirmed"}
+
+
+TAGS = {
+    "sentinel": ["security"], "breachwatch": ["security", "breach"], "voyager": ["travel"], "chronos": ["calendar"],
+    "courier": ["messaging"], "caller": ["calling", "messaging"], "lexicon": ["documents", "extraction"],
+    "scholar": ["research"], "shield": ["insurance"], "market": ["shopping", "research", "pricing"],
+    "pricescout": ["pricing", "research"], "locus": ["local"], "broker": ["negotiation"], "advocate": ["disputes", "legal"],
+    "ledgerly": ["bills", "extraction"],
+}
+CRITERIA = {
+    "sentinel": [_ev("sandbox_action", ["simulated"], d="session revocation read back (sandbox)"),
+                 {"type": "count", "path": "password_order", "op": ">=", "value": 3, "description": "prioritized recovery order"}],
+    "breachwatch": [_ev("breach_api", d="breach database re-queried and matched")],
+    "voyager": [{"type": "field", "path": "itinerary.depart_airport", "description": "itinerary extracted"},
+                _ev("document", d="source text hashed")],
+    "chronos": [_ev("calendar_ics", d="valid ICS created")],
+    "courier": [_ev("email_sent|sms_sent", d="message confirmed by the provider")],
+    "caller": [_ev("call_completed", d="call completed per Twilio"), {"type": "count", "path": "answers", "op": ">=", "value": 1, "description": "answers captured"}],
+    "lexicon": [{"type": "count", "path": "fields", "op": ">=", "value": 1, "description": "1+ field with an exact quote"}],
+    "scholar": [_ev("web_citation", d="at least one source fetched")],
+    "shield": [_ev("document", d="claim packet created"), _ev("sandbox_action", ["simulated"], d="claim submission read back (sandbox)")],
+    "market": [{"type": "count", "path": "offers", "op": ">=", "value": 1, "description": "priced offers"}, _ev("web_citation", d="offer sources fetched")],
+    "pricescout": [{"type": "number", "path": "band.typical_usd", "op": ">", "value": 0, "description": "typical price found"},
+                   _ev("web_citation", d="price sources fetched")],
+    "locus": [{"type": "count", "path": "places", "op": ">=", "value": 1, "description": "real places found"}, _ev("osm_place", d="map objects fetched")],
+    "broker": [{"type": "field", "path": "strategy.target", "description": "data backed target price"}],
+    "advocate": [_ev("document", d="letter saved"), {"type": "count", "path": "citations", "op": ">=", "value": 1, "description": "letter cites sources"}],
+    "ledgerly": [_ev("computation", d="totals recomputed"), {"type": "count", "path": "items", "op": ">=", "value": 1, "description": "line items parsed"}],
+}
+for _s in SPECIALISTS:
+    _s.capability_tags = TAGS.get(_s.skill, [])
+    _s.criteria = CRITERIA.get(_s.skill, [])

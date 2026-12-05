@@ -1,0 +1,103 @@
+# EVORYN v2: gap analysis, design, acceptance criteria
+
+## 1. Gap analysis of v1 (verified against the code, not the pitch)
+
+| Area | v1 reality | Severity | Audit claim correct? |
+|---|---|---|---|
+| Task execution | Job graph runs inside the chat handler coroutine. A restart mid job loses all progress; no per step state. | P0 | yes |
+| Idempotency | Settlement is idempotent per hold; steps are not (a retried step can repeat an external action). | P0 | partly |
+| Budget | `reserve` reads spend then writes the hold in two statements. Concurrent hires can overshoot the cap. | P0 | yes |
+| Dashboard | Bound to 0.0.0.0, no auth, shows job text and events. | P0 | yes |
+| Verifier | Fails open: unfetchable citations pass, a local registry row counts as "registration", sandbox readback counts as verified. One boolean for everything. | P0 | yes |
+| Status model | "verified" conflates executed / provider confirmed / outcome achieved / paid. | P0 | yes |
+| Outcome | Success criteria are prose only; nothing checks them. | P0 | yes |
+| Payments | Inter agent settlement uses a custom SettlementNotice, not AgentPaymentProtocol. Demo rows were simulated. | P0 | yes |
+| Economy | Fixed prices, no competition, no reputation. | P1 | yes |
+| Genesis | Only generates deterministic document parsers. Isolation is AST filter + rlimits in a normal subprocess (network reachable). | P1 | yes |
+| Personal context | No memory, no commitments, no triggers, approvals are per job only. Session keyed by sender but store is not user scoped. | P1 | yes |
+| Demos | One offline scenario. | P1 | yes |
+| Mission Control | 2D, mostly declared structure, no replay, no DAG. | P2 | yes |
+| Agentverse | Registration code path exists, never exercised live; the dashboard showed 0 registered. | Final | yes |
+
+Kept from v1: agent identities (seed derivation unchanged), chat + work protocols, card builders, specialists, Treasurer/Verifier/Watchdog/Guardian/Genesis roles, SQLite ledger, dashboard API shape.
+
+## 2. Design
+
+### 2.1 Typed contracts (contracts.py, extended)
+* `ClaimLevel`: per task four independent claims
+  * `executed`: the agent performed the action (tool call returned)
+  * `provider_confirmed`: an external system acknowledged it, checked by the Verifier via readback
+  * `outcome_verified`: the step's acceptance criteria evaluated true by the Outcome Judge
+  * `payment`: `none | reserved | settled_onchain | settled_simulated | released`
+* `EvidenceCheck`: `confirmed | unconfirmed | failed | simulated` (replaces the boolean). Fail closed: only `confirmed` counts toward provider confirmation.
+* `Criterion` (machine checkable): `{type: evidence|field|number|count|text, ...}` evaluated deterministically.
+* `Proposal`, `CallForProposals` (economy), `Commitment`, `ConsentRecord`, `StandingApproval` (assistant), `AgentVersion` (Genesis lineage).
+
+### 2.2 Durable runtime (runtime.py)
+* `tasks` table: one row per plan step with status, attempts, idempotency key, inputs, result, claims.
+* `JobRunner`: dependency graph scheduler with a concurrency limit, persists every transition, resumes `running`/`pending` jobs on boot, never re runs a step whose external action already committed (idempotency key checked before execution).
+* Cancellation and consent revocation are checked between steps and before each external action.
+
+### 2.3 Money
+* `store.reserve_atomic`: `BEGIN IMMEDIATE` transaction computing committed spend and inserting the hold together. Cap invariant cannot be raced.
+* Real AgentPaymentProtocol between agents: Treasurer is the **buyer** role, every specialist the **seller** role.
+  `SettlementDue (work)` -> seller `RequestPayment` -> Treasurer pays (FET testnet) -> `CommitPayment(tx)` -> seller independently verifies the tx on chain -> `CompletePayment` (or `CancelPayment`). Treasurer records both its own chain readback and the seller's completion.
+* Payment states never collapse: `settled_onchain` only after chain readback; `settled_simulated` is always labeled and excluded from "FET settled" totals.
+
+### 2.4 Economy (market.py)
+* Specialists declare capability tags and a pricing policy (base price, load factor, complexity factor).
+* `CallForProposals` goes to every agent advertising the tag; each answers a `Proposal(price, eta, confidence)`.
+* Selection score = reliability (Beta smoothed verified outcome rate) x suitability / normalized price, with latency penalty, max price and permission filters. Decision and all bids are logged.
+* Reputation is updated only from Outcome Judge results, never from self reports.
+* Nested subcontracting draws from the same job budget through the atomic reserve; depth is capped.
+
+### 2.5 Verification and outcomes (verify.py, outcome.py)
+* Verifier fails closed. Registration needs an Agentverse API confirmation flag, not a local row. Unreachable citations are `unconfirmed`. Sandbox evidence is `simulated`.
+* Outcome Judge evaluates step and contract criteria against task data + checked evidence. Contract status = function of criteria, not of tool success.
+
+### 2.6 Genesis v2 (genesis/)
+Archetypes chosen by the Designer from the gap:
+* `transform`: deterministic data extraction/reconciliation (code)
+* `verifier`: deterministic acceptance check (code)
+* `optimizer`: constrained allocation/planning (code)
+* `composite`: a new reusable specialist composed from existing agents as a validated declarative workflow (no code)
+* `monitor`: a condition over an existing agent's output evaluated on a schedule (no code beyond a safe expression)
+
+Code archetypes: **tournament** of up to 3 candidates scored on the same hidden suite (correctness first, then latency). Best qualifying candidate becomes active; later versions are promoted only if strictly better. Lineage in `agent_versions`.
+
+Isolation backends, strongest available: Docker (`--network none --read-only --memory`), Linux namespaces via `unshare` (no network, new user/pid ns), macOS `sandbox-exec` (deny network and writes). Plain rlimit subprocess counts as weak isolation, and launching a code agent on it is refused unless `EVORYN_ALLOW_WEAK_SANDBOX=1`.
+
+### 2.7 Personal assistant (memory.py)
+* Per user `profile` facts saved only on explicit consent ("remember..."), deletable ("forget..."), each with provenance.
+* `commitments`: time triggers or monitor triggers; when due, EVORYN drafts a new contract and asks for consent. It never acts beyond a standing approval.
+* `standing_approvals`: per user contacts and a monthly spend ceiling, set explicitly.
+* Every table is keyed by user; a job can only read its own user's context.
+
+### 2.8 Demonstrations (demos/missions.py)
+* A. Cross agent execution: bidding, subcontracting, real tools (faked offline), payment protocol, receipt.
+* B. Unknown capability: Genesis tournament builds a new specialist, launches it, EVORYN hires it, a second job reuses it.
+* C. Adversarial: a specialist returns fabricated evidence; Verifier rejects; reputation drops; Watchdog fails over; Genesis evolves a verifier/transform v2 that beats v1; rerun passes.
+
+### 2.9 Mission Control v2
+Three.js scene driven only by backend events: workforce, economy, evolution views; edges only from observed messages; Genesis agents materialize when published; job DAG panel with per task claims; timeline replay scrubber. Localhost bound, token required.
+
+## 3. Acceptance criteria (each has a test)
+
+| # | Criterion | Test |
+|---|---|---|
+| R1 | Killing the runner mid job and restarting resumes pending steps and does not repeat a committed external action | test_runtime |
+| R2 | 20 concurrent reservations against a cap never exceed it | test_runtime |
+| R3 | DAG runs independent steps in parallel and respects dependencies | test_runtime |
+| V1 | Unfetchable citation -> unconfirmed; local registry row -> not registration proof; sandbox -> simulated | test_verify |
+| V2 | A step with executed=true but failing criteria ends `outcome_verified=false` and the job is not complete | test_verify |
+| P1 | Inter agent settlement exchanges RequestPayment/CommitPayment/CompletePayment messages | e2e missions |
+| P2 | Simulated settlements are never counted as settled FET anywhere (store, receipt, dashboard API) | test_economy |
+| E1 | With 2+ bidders the selection follows score; a low reputation agent loses to a pricier reliable one | test_economy |
+| E2 | Reputation changes only from Outcome Judge results | test_economy |
+| G1 | Designer picks the archetype matching the gap; composite agents validate their workflow | test_genesis |
+| G2 | Tournament picks the best of N on hidden tests; v2 replaces v1 only if strictly better | test_genesis |
+| G3 | Generated code cannot open a network socket under the chosen backend | test_genesis |
+| A1 | Facts are saved only after explicit consent and deleted on forget; another user cannot read them | test_memory |
+| A2 | A due commitment produces a consent request, not an action | test_memory |
+| D1-3 | Missions A, B, C pass end to end offline | demos/missions.py |
+| M1 | Dashboard refuses requests without the token and binds to 127.0.0.1 by default | test_dashboard |

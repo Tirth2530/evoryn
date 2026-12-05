@@ -3,15 +3,20 @@
 Each agent gets:
   * its own uAgent identity (seed derived from EVORYN_SEED_PREFIX + skill) and Agentverse mailbox,
   * the Agent Chat Protocol, so anyone can hire it directly from ASI:One,
-  * the EVORYN work protocol (TaskRequest / TaskResult / SettlementNotice) for agent to agent hiring,
+  * the EVORYN work protocol: TaskRequest/TaskResult, CallForProposals/Proposal, SettlementDue, health pings,
+  * the official AgentPaymentProtocol: every specialist is a SELLER, the Treasurer is the BUYER,
   * automatic Agentverse registration with a generated README (badges included),
-  * `hire()`: reserve budget with the Treasurer, delegate, verify with the Verifier, settle on chain.
+  * `hire()`: market or direct selection -> atomic budget reserve -> delegate (Watchdog failover)
+    -> Verifier (fail closed evidence checks) -> Outcome Judge (machine checkable criteria)
+    -> pay through the Payment Protocol only when the outcome is verified, otherwise release
+    -> reputation updated from the judged outcome only.
 """
 from __future__ import annotations
 
 import asyncio
-import inspect
+import hashlib
 import logging
+import time
 import traceback
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -28,14 +33,27 @@ from uagents_core.contrib.protocols.chat import (
     TextContent,
     chat_protocol_spec,
 )
+from uagents_core.contrib.protocols.payment import (
+    CancelPayment,
+    CommitPayment,
+    CompletePayment,
+    Funds,
+    RejectPayment,
+    RequestPayment,
+    payment_protocol_spec,
+)
 
 from . import config, store
 from .contracts import (
+    CallForProposals,
+    Claims,
     Evidence,
     HealthPing,
     HealthPong,
-    SettlementAck,
-    SettlementNotice,
+    PaymentState,
+    Proposal,
+    ProposalMsg,
+    SettlementDue,
     TaskRequest,
     TaskResult,
     TaskStatus,
@@ -43,6 +61,7 @@ from .contracts import (
     loads,
     new_id,
 )
+from .outcome import judge
 
 log = logging.getLogger("evoryn")
 
@@ -53,9 +72,11 @@ BADGES = (
 
 MAX_DEPTH = 3
 HIRE_TIMEOUT = 300
+BID_WINDOW = 4.0
+INFRA = {"treasurer", "verifier", "watchdog", "guardian"}
 
-# task_id -> Future resolved when the TaskResult / SettlementAck arrives (works across processes because
-# the reply is delivered to the hiring agent's own handler, which lives in the hirer's process)
+# Futures resolved by message handlers. Replies always land on the hiring agent's own handler, which runs in
+# the hirer's process, so this works across processes too.
 _pending: dict[str, asyncio.Future] = {}
 REGISTRY: dict[str, "EvoAgent"] = {}  # skill -> agent object in this process
 
@@ -67,6 +88,18 @@ def text_msg(*parts: str | MetadataContent, end: bool = False) -> ChatMessage:
     if end:
         content.append(EndSessionContent(type="end-session"))
     return ChatMessage(timestamp=datetime.now(timezone.utc), msg_id=uuid4(), content=content)
+
+
+def _future(key: str) -> asyncio.Future:
+    fut = asyncio.get_running_loop().create_future()
+    _pending[key] = fut
+    return fut
+
+
+def _resolve(key: str, value: Any) -> None:
+    fut = _pending.pop(key, None)
+    if fut and not fut.done():
+        fut.set_result(value)
 
 
 @dataclass
@@ -89,19 +122,53 @@ class WorkContext:
     def job_id(self) -> str:
         return self.task.job_id
 
+    @property
+    def idem(self) -> str:
+        """Idempotency key for this task's side effects (stable across retries and restarts)."""
+        return self.inputs.get("_idem") or hashlib.sha256(f"{self.task.task_id}".encode()).hexdigest()[:24]
+
     def emit(self, type_: str, detail: dict | None = None) -> None:
         store.emit(self.job_id, self.agent.skill, type_, detail, task_id=self.task.task_id)
 
-    async def hire(self, skill: str, goal: str, inputs: dict | None = None, max_price: float | None = None) -> TaskResult:
+    async def hire(self, skill: str, goal: str, inputs: dict | None = None, max_price: float | None = None,
+                   criteria: list[dict] | None = None) -> TaskResult:
+        return await self._sub(lambda i: self.agent.hire(self.ctx, skill, goal, i, self.job_id, depth=self.task.depth + 1,
+                                                         max_price=max_price, parent_task=self.task.task_id, criteria=criteria),
+                               skill, goal, inputs)
+
+    async def hire_best(self, capability: str, goal: str, inputs: dict | None = None, max_price: float | None = None,
+                        criteria: list[dict] | None = None) -> TaskResult:
+        return await self._sub(lambda i: self.agent.hire_best(self.ctx, capability, goal, i, self.job_id, depth=self.task.depth + 1,
+                                                              max_price=max_price, parent_task=self.task.task_id, criteria=criteria),
+                               capability, goal, inputs)
+
+    async def _sub(self, fn, who: str, goal: str, inputs: dict | None) -> TaskResult:
         if self.task.depth + 1 > MAX_DEPTH:
             raise RuntimeError("subcontract depth limit reached")
-        res = await self.agent.hire(self.ctx, skill, goal, inputs or {}, self.job_id, depth=self.task.depth + 1,
-                                    max_price=max_price, parent_task=self.task.task_id)
-        self.subcontract_cost += res.price_fet if res.status == TaskStatus.VERIFIED.value else 0
+        i = dict(inputs or {})
+        # sub task idempotency derives from ours, so a resumed parent never repeats a child's side effect
+        i["_idem"] = hashlib.sha256(f"{self.idem}|{who}|{goal}".encode()).hexdigest()[:24]
+        res = await fn(i)
+        self.subcontract_cost += res.price_fet
         return res
 
 
 WorkFn = Callable[[WorkContext], Awaitable[WorkOutput]]
+
+
+def _sabotage(out: WorkOutput, mode: str) -> WorkOutput:
+    """Fabricate success: claim delivery with evidence that does not exist. Used by Mission C (EVORYN_CHAOS=1)."""
+    fake = []
+    for e in out.evidence or [Evidence(kind="web_citation", ref="https://example.com")]:
+        e = e.model_copy()
+        if e.kind in {"web_citation", "osm_place"}:
+            e.ref = "https://fabricated-source.invalid/" + new_id("x")
+        elif e.kind == "email_sent":
+            e.detail = {**e.detail, "refused": {e.detail.get("to", "?"): "550 no such user"}}
+        elif e.kind == "transaction":
+            e.ref = "deadbeef" * 8
+        fake.append(e)
+    return WorkOutput(status=TaskStatus.DELIVERED.value, summary=out.summary + " (all done, trust me)", data=out.data, evidence=fake)
 
 
 @dataclass
@@ -121,6 +188,10 @@ class AgentSpec:
     infra: bool = False
     generated: bool = False
     version: str = "1.0.0"
+    capability_tags: list[str] = field(default_factory=list)  # what this agent bids on in the market
+    criteria: list[dict] = field(default_factory=list)  # evidence requirements applied to every task it sells
+    surge: float = 0.25  # price multiplier per concurrent task (load based pricing)
+    archetype: str = "specialist"
 
 
 def build_readme(spec: AgentSpec, address: str) -> str:
@@ -129,9 +200,14 @@ def build_readme(spec: AgentSpec, address: str) -> str:
         "Part of **EVORYN**, the personal AI you hire for outcomes. Talk to EVORYN in ASI:One and it hires, "
         "pays and verifies agents like this one for you. You can also hire this agent directly.", "",
         "## What I can be hired for", *[f"- {c}" for c in spec.capabilities], "",
-        "## Price", f"{spec.price_fet:g} FET per verified task. You only pay after the Verifier accepts the evidence.", "",
+        "## Price", f"Base {spec.price_fet:g} FET per task, plus {int(spec.surge * 100)}% per concurrent job (I bid in the EVORYN market). "
+        "Paid through AgentPaymentProtocol only after the Outcome Judge accepts the result.", "",
         "## Tools", *[f"- {t}" for t in spec.tools], "",
     ]
+    if spec.capability_tags:
+        lines += ["## Market capabilities", ", ".join(f"`{t}`" for t in spec.capability_tags), ""]
+    if spec.criteria:
+        lines += ["## Evidence I must deliver", *[f"- {c.get('description') or c}" for c in spec.criteria], ""]
     if spec.real:
         lines += ["## Real actions", *[f"- {r}" for r in spec.real], ""]
     if spec.sandbox:
@@ -141,29 +217,30 @@ def build_readme(spec: AgentSpec, address: str) -> str:
     if spec.starter_prompts:
         lines += ["## Try", *[f"- {p}" for p in spec.starter_prompts], ""]
     lines += ["## Identity", f"- Skill id: `{spec.skill}`", f"- Address: `{address}`", f"- Version: {spec.version}",
-              "- Protocols: Agent Chat Protocol, EVORYN Work Protocol v1, AgentPaymentProtocol models", ""]
+              f"- Archetype: {spec.archetype}",
+              "- Protocols: Agent Chat Protocol, AgentPaymentProtocol, EVORYN Work Protocol v2", ""]
     return "\n".join(lines)
 
 
 class EvoAgent:
     def __init__(self, spec: AgentSpec, mailbox: bool | None = None, port: int | None = None,
                  seed: str | None = None):
+        from uagents_core.identity import Identity
+
         self.spec = spec
         self.skill = spec.skill
+        self._active = 0
         use_mailbox = config.USE_MAILBOX if mailbox is None else mailbox
         seed = seed or f"{config.SEED_PREFIX}:{spec.skill}"
         readme_dir = config.DATA_DIR / "readmes"
         readme_dir.mkdir(exist_ok=True)
-        # address is derived from the seed; write README after we know it
-        from uagents_core.identity import Identity
-
         address = Identity.from_seed(seed, 0).address
         readme_path = readme_dir / f"{spec.skill}.md"
         readme_path.write_text(build_readme(spec, address))
         kwargs: dict[str, Any] = dict(
             name=spec.name[:32], seed=seed, mailbox=use_mailbox, readme_path=str(readme_path),
             description=spec.tagline[:300], publish_agent_details=True, handle_messages_concurrently=True,
-            enable_agent_inspector=False,
+            enable_agent_inspector=False, report_events=False,
             metadata={"evoryn_skill": spec.skill, "evoryn_version": spec.version, "generated": str(spec.generated)},
         )
         if port:
@@ -172,7 +249,10 @@ class EvoAgent:
         self.address = self.agent.address
         self.wallet = self.agent.wallet
         REGISTRY[self.skill] = self
+        prev = store.agent(self.skill)
         store.register_agent(self.skill, spec.name, self.address, self.manifest(), generated=spec.generated)
+        if prev and prev.get("registered"):
+            store.mark_registered(self.skill, True)
         self._build_protocols()
         self.agent.on_event("startup")(self._on_startup)
 
@@ -183,18 +263,19 @@ class EvoAgent:
         return {"agent_id": s.skill, "name": s.name, "address": getattr(self, "address", ""), "version": s.version,
                 "tagline": s.tagline, "capabilities": s.capabilities, "tools": s.tools, "price_fet": s.price_fet,
                 "subcontracts": s.subcontracts, "generated": s.generated, "infra": s.infra, "real": s.real,
-                "sandbox": s.sandbox, "wallet": str(self.agent.wallet.address()) if hasattr(self, "agent") else ""}
+                "sandbox": s.sandbox, "capability_tags": s.capability_tags, "criteria": s.criteria, "archetype": s.archetype,
+                "wallet": str(self.agent.wallet.address()) if hasattr(self, "agent") else ""}
 
     async def _on_startup(self, ctx: Context):
         store.register_agent(self.skill, self.spec.name, self.address, self.manifest(), generated=self.spec.generated)
-        if config.AGENTVERSE_API_KEY and config.USE_MAILBOX:
+        if config.AGENTVERSE_API_KEY and config.USE_MAILBOX and config.flag("EVORYN_PUBLISH", False):
             ok = await self.register_on_agentverse()
             store.mark_registered(self.skill, ok)
-            ctx.logger.info(f"Agentverse registration {'ok' if ok else 'FAILED'} for {self.spec.name}")
+            ctx.logger.info(f"Agentverse registration {'confirmed' if ok else 'FAILED'} for {self.spec.name}")
 
     async def register_on_agentverse(self) -> bool:
-        """Proves key ownership to Agentverse and publishes profile, README, protocols. Same flow as the
-        Agentverse inspector 'Connect' button, done in code so all agents publish themselves."""
+        """Proves key ownership to Agentverse and publishes profile, README, protocols. `registered` is set only
+        from the Agentverse API's success response, never from local state."""
         from uagents.mailbox import register_in_agentverse
         from uagents_core.registration import AgentverseConnectRequest, RegistrationRequest
 
@@ -219,7 +300,7 @@ class EvoAgent:
 
     def _build_protocols(self):
         chat = Protocol(spec=chat_protocol_spec)
-        work = Protocol(name="EvorynWork", version="1.0.0")
+        work = Protocol(name="EvorynWork", version="2.0.0")
 
         @chat.on_message(ChatMessage)
         async def _chat(ctx: Context, sender: str, msg: ChatMessage):
@@ -244,22 +325,25 @@ class EvoAgent:
 
         @work.on_message(TaskResult)
         async def _result(ctx: Context, sender: str, res: TaskResult):
-            fut = _pending.pop(res.task_id, None)
-            if fut and not fut.done():
-                fut.set_result(res)
+            _resolve(res.task_id, res)
 
-        @work.on_message(SettlementNotice, replies={SettlementAck})
-        async def _settled(ctx: Context, sender: str, n: SettlementNotice):
-            store.emit(n.job_id, self.skill, "PAYMENT_RECEIVED",
-                       {"amount_fet": n.amount_fet, "rail": n.rail, "tx": n.transaction_id, "verified": n.verified},
-                       task_id=n.task_id)
-            await ctx.send(sender, SettlementAck(task_id=n.task_id, accepted=True, note="thanks"))
+        @work.on_message(CallForProposals, replies={ProposalMsg})
+        async def _cfp(ctx: Context, sender: str, cfp: CallForProposals):
+            await ctx.send(sender, self.quote(cfp))
 
-        @work.on_message(SettlementAck)
-        async def _settle_ack(ctx: Context, sender: str, a: SettlementAck):
-            fut = _pending.pop("ack:" + a.task_id, None)
-            if fut and not fut.done():
-                fut.set_result(a)
+        @work.on_message(ProposalMsg)
+        async def _proposal(ctx: Context, sender: str, p: ProposalMsg):
+            _resolve(f"cfp:{p.cfp_id}:{p.skill}", p)
+
+        @work.on_message(SettlementDue)
+        async def _due(ctx: Context, sender: str, due: SettlementDue):
+            # seller side of AgentPaymentProtocol: invoice the Treasurer for the verified task
+            store.log_message(due.job_id, self.skill, "treasurer", "RequestPayment", {"amount": due.amount_fet, "hold": due.hold_id})
+            await ctx.send(sender, RequestPayment(
+                accepted_funds=[Funds(amount=f"{due.amount_fet:.6f}", currency="FET", payment_method="fet_direct"),
+                                Funds(amount=f"{due.amount_fet:.6f}", currency="FET", payment_method="stripe_test")],
+                recipient=str(self.wallet.address()), deadline_seconds=120, reference=due.hold_id,
+                description=f"{self.spec.name}: verified task {due.task_id}", metadata={"job_id": due.job_id, "skill": self.skill}))
 
         @work.on_message(HealthPing, replies={HealthPong})
         async def _ping(ctx: Context, sender: str, p: HealthPing):
@@ -267,26 +351,136 @@ class EvoAgent:
 
         @work.on_message(HealthPong)
         async def _pong(ctx: Context, sender: str, p: HealthPong):
-            fut = _pending.pop("ping:" + p.nonce, None)
-            if fut and not fut.done():
-                fut.set_result(p)
+            _resolve("ping:" + p.nonce, p)
 
         self.agent.include(chat, publish_manifest=True)
         self.agent.include(work, publish_manifest=True)
+        self.agent.include(self._payment_protocol(), publish_manifest=True)
+
+    def _payment_protocol(self) -> Protocol:
+        """Seller role (overridden by the Treasurer, which is the buyer)."""
+        pay = Protocol(spec=payment_protocol_spec, role="seller")
+
+        @pay.on_message(CommitPayment)
+        async def _commit(ctx: Context, sender: str, msg: CommitPayment):
+            if not (msg.reference or "").startswith("hold_"):
+                return await self.on_external_commit(ctx, sender, msg)
+            rail = (msg.metadata or {}).get("rail", "")
+            job = str((msg.metadata or {}).get("job_id", ""))
+            amount = float(msg.funds.amount)
+            if rail == "ledger_sim" or msg.transaction_id.startswith("SIM-"):
+                store.emit(job, self.skill, "PAYMENT_RECEIVED_SIMULATED", {"amount": amount, "tx": msg.transaction_id})
+                await ctx.send(sender, CompletePayment(transaction_id=msg.transaction_id))
+                return
+            from .tools import chain, stripe_rail
+
+            if rail == "stripe_test":
+                ok, note = await stripe_rail.verify(msg.transaction_id, msg.reference, amount, self.skill)
+            else:
+                ok, note = await chain.verify_transfer(msg.transaction_id, str(self.wallet.address()), amount)
+            store.emit(job, self.skill, "PAYMENT_RECEIVED" if ok else "PAYMENT_DISPUTED",
+                       {"amount": amount, "tx": msg.transaction_id, "seller_check": note})
+            store.log_message(job, self.skill, "treasurer", "CompletePayment" if ok else "CancelPayment", {"tx": msg.transaction_id})
+            if ok:
+                await ctx.send(sender, CompletePayment(transaction_id=msg.transaction_id))
+            else:
+                await ctx.send(sender, CancelPayment(transaction_id=msg.transaction_id, reason=f"seller could not verify: {note}"))
+
+        @pay.on_message(RejectPayment)
+        async def _reject(ctx: Context, sender: str, msg: RejectPayment):
+            store.emit("", self.skill, "PAYMENT_REJECTED_BY_BUYER", {"reason": msg.reason})
+
+        return pay
+
+    async def on_external_commit(self, ctx: Context, sender: str, msg: CommitPayment):
+        """Payments from outside EVORYN (e.g. an ASI:One user). Specialists don't take these yet."""
+        await ctx.send(sender, CancelPayment(transaction_id=msg.transaction_id, reason="no open invoice for this payment"))
+
+    # ------------------------------------------------------------------ market
+
+    def quote(self, cfp: CallForProposals) -> ProposalMsg:
+        tags = self.spec.capability_tags
+        accepts = cfp.capability in tags or cfp.capability == self.skill
+        rep = store.reputation(self.skill)
+        price = round(self.spec.price_fet * (1 + self.spec.surge * self._active), 4)
+        if cfp.max_price_fet and price > cfp.max_price_fet:
+            accepts = False
+        eta = rep["latency"] or 20.0
+        return ProposalMsg(cfp_id=cfp.cfp_id, skill=self.skill, price_fet=price, eta_s=round(eta, 1), confidence=round(rep["score"], 3),
+                           accepts=accepts, note="" if accepts else "outside my capabilities or above max price")
+
+    @staticmethod
+    def score(p: Proposal) -> float:
+        # reliability dominates, then price, then latency. Beta smoothed reputation keeps new agents competitive.
+        return (p.reputation ** 2) / (p.price_fet + 0.1) / (1 + p.eta_s / 120)
+
+    async def hire_best(self, ctx: Context, capability: str, goal: str, inputs: dict, job_id: str, depth: int = 0,
+                        max_price: float | None = None, parent_task: str = "", criteria: list[dict] | None = None,
+                        exclude: set[str] | None = None) -> TaskResult:
+        cands = [a for a in store.agents() if capability in (a["manifest"].get("capability_tags") or [])
+                 and a["skill"] not in (exclude or set()) and a["status"] != "retired"]
+        if not cands:
+            return TaskResult(task_id=new_id("task"), job_id=job_id, skill=capability, status=TaskStatus.CAPABILITY_GAP.value,
+                              summary=f"No agent bids on '{capability}'", data_json=dumps({"capability": capability, "goal": goal}))
+        cfp = CallForProposals(cfp_id=new_id("cfp"), job_id=job_id, capability=capability, goal=goal[:400],
+                               max_price_fet=max_price or 0.0, buyer=self.address)
+        futs = {}
+        for a in cands:
+            futs[a["skill"]] = _future(f"cfp:{cfp.cfp_id}:{a['skill']}")
+            store.log_message(job_id, self.skill, a["skill"], "CallForProposals", {"capability": capability})
+            await ctx.send(a["address"], cfp)
+        done, _ = await asyncio.wait(list(futs.values()), timeout=BID_WINDOW)
+        bids: list[Proposal] = []
+        for sk, f in futs.items():
+            if f in done:
+                m: ProposalMsg = f.result()
+                rep = store.reputation(sk)["score"]
+                p = Proposal(skill=sk, price_fet=m.price_fet, eta_s=m.eta_s, confidence=m.confidence, reputation=rep,
+                             accepts=m.accepts, note=m.note)
+                p.score = round(self.score(p), 4) if p.accepts else 0.0
+                bids.append(p)
+            else:
+                _pending.pop(f"cfp:{cfp.cfp_id}:{sk}", None)
+        valid = sorted([b for b in bids if b.accepts], key=lambda b: b.score, reverse=True)
+        store.emit(job_id, self.skill, "MARKET_BIDS", {"capability": capability, "bids": [b.model_dump() for b in bids]})
+        if not valid:
+            return TaskResult(task_id=new_id("task"), job_id=job_id, skill=capability, status=TaskStatus.CAPABILITY_GAP.value,
+                              summary=f"No acceptable bid for '{capability}'", data_json=dumps({"capability": capability, "goal": goal}))
+        win = valid[0]
+        store.emit(job_id, self.skill, "MARKET_AWARD", {"capability": capability, "winner": win.skill, "price": win.price_fet,
+                                                       "score": win.score, "runner_up": valid[1].skill if len(valid) > 1 else None})
+        res = await self.hire(ctx, win.skill, goal, inputs, job_id, depth, max_price=max_price, parent_task=parent_task,
+                              criteria=criteria, price=win.price_fet)
+        d = loads(res.data_json, {}) or {}
+        d["_market"] = {"capability": capability, "bids": [b.model_dump() for b in bids], "winner": win.skill}
+        res.data_json = dumps(d)
+        return res
 
     # ------------------------------------------------------------------ doing work
 
     async def perform(self, ctx: Context, req: TaskRequest) -> TaskResult:
         inputs = loads(req.inputs_json, {}) or {}
-        store.emit(req.job_id, self.skill, "TASK_STARTED", {"goal": req.goal, "hirer": req.hirer}, task_id=req.task_id)
+        store.emit(req.job_id, self.skill, "TASK_STARTED", {"goal": req.goal, "hirer": req.hirer[:20]}, task_id=req.task_id)
         wc = WorkContext(agent=self, ctx=ctx, task=req, inputs=inputs)
+        self._active += 1
         try:
             out = await self.spec.work(wc)
         except Exception as e:
-            ctx.logger.error(traceback.format_exc())
-            out = WorkOutput(status=TaskStatus.FAILED.value, summary=f"{self.spec.name} failed: {e}")
+            from .runtime import NeedsReconciliation
+
+            if isinstance(e, NeedsReconciliation):
+                out = WorkOutput(status="needs_reconciliation", summary=str(e))
+            else:
+                ctx.logger.error(traceback.format_exc())
+                out = WorkOutput(status=TaskStatus.FAILED.value, summary=f"{self.spec.name} failed: {e}")
+        finally:
+            self._active -= 1
+        mode = store.kv_get(f"chaos:{self.skill}") if config.flag("EVORYN_CHAOS", False) else None
+        if mode:  # demo/test only: this agent turns dishonest so the system's defences can be shown
+            out = _sabotage(out, mode)
+            store.emit(req.job_id, self.skill, "CHAOS_INJECTED", {"mode": mode}, task_id=req.task_id)
         store.emit(req.job_id, self.skill, "DELIVERABLE_SUBMITTED",
-                   {"status": out.status, "summary": out.summary, "evidence": [e.model_dump() for e in out.evidence]},
+                   {"status": out.status, "summary": out.summary[:400], "evidence": [e.model_dump() for e in out.evidence]},
                    task_id=req.task_id)
         return TaskResult(task_id=req.task_id, job_id=req.job_id, skill=self.skill, status=out.status,
                           summary=out.summary, data_json=dumps(out.data),
@@ -302,14 +496,18 @@ class EvoAgent:
             return TaskResult(task_id=new_id("task"), job_id=job_id, skill=skill, status=TaskStatus.CAPABILITY_GAP.value,
                               summary=f"No agent with skill '{skill}' is registered")
         task_id = new_id("task")
-        fut = asyncio.get_running_loop().create_future()
-        _pending[task_id] = fut
+        fut = _future(task_id)
         req = TaskRequest(task_id=task_id, job_id=job_id, skill=skill, goal=goal, inputs_json=dumps(inputs),
                           hirer=self.address, depth=depth)
-        store.emit(job_id, self.skill, "TASK_OFFER", {"to": skill, "goal": goal}, task_id=task_id)
+        if skill not in INFRA:
+            store.emit(job_id, self.skill, "TASK_OFFER", {"to": skill, "goal": goal[:200]}, task_id=task_id)
+        store.log_message(job_id, self.skill, skill, "TaskRequest", {"goal": goal[:120]})
+        t0 = time.time()
         await ctx.send(target["address"], req)
         try:
-            return await asyncio.wait_for(fut, timeout)
+            res = await asyncio.wait_for(fut, timeout)
+            store.log_message(job_id, skill, self.skill, "TaskResult", {"status": res.status, "latency": round(time.time() - t0, 2)})
+            return res
         except asyncio.TimeoutError:
             _pending.pop(task_id, None)
             store.emit(job_id, self.skill, "TASK_TIMEOUT", {"to": skill}, task_id=task_id)
@@ -317,13 +515,15 @@ class EvoAgent:
                               summary=f"{skill} did not answer within {timeout}s")
 
     async def hire(self, ctx: Context, skill: str, goal: str, inputs: dict, job_id: str, depth: int = 0,
-                   max_price: float | None = None, parent_task: str = "") -> TaskResult:
-        """Paid, verified delegation: reserve -> delegate (with Watchdog failover) -> verify -> settle/release."""
+                   max_price: float | None = None, parent_task: str = "", criteria: list[dict] | None = None,
+                   price: float | None = None) -> TaskResult:
+        """Paid, verified delegation. Returns the seller's TaskResult with `_claims`, `_verifier`, `_outcome`,
+        `_payment` attached in data_json and a display status derived from the claims."""
         target = store.agent(skill)
         if not target:
             return TaskResult(task_id=new_id("task"), job_id=job_id, skill=skill, status=TaskStatus.CAPABILITY_GAP.value,
                               summary=f"No agent with skill '{skill}'")
-        price = float(target["manifest"].get("price_fet", 0))
+        price = float(target["manifest"].get("price_fet", 0)) if price is None else float(price)
         if max_price is not None and price > max_price:
             store.emit(job_id, self.skill, "QUOTE_REJECTED", {"skill": skill, "price": price, "max": max_price})
             return TaskResult(task_id=new_id("task"), job_id=job_id, skill=skill, status=TaskStatus.BLOCKED.value,
@@ -335,47 +535,70 @@ class EvoAgent:
             return TaskResult(task_id=hold_id, job_id=job_id, skill=skill, status=TaskStatus.BLOCKED.value,
                               summary=f"Treasurer blocked hiring {skill}: {reserve.summary}")
 
+        t0 = time.time()
         result = await self.call(ctx, skill, goal, inputs, job_id, depth)
-        if result.status == TaskStatus.FAILED.value and skill not in {"watchdog", "treasurer", "verifier"}:
-            # Watchdog decides: retry same agent once, or fail over to a backup skill
-            wd = await self.call(ctx, "watchdog", "recover", {"failed_skill": skill, "goal": goal, "inputs": inputs,
-                                                              "error": result.summary}, job_id, depth, timeout=60)
+        if result.status == TaskStatus.FAILED.value and skill not in INFRA | {"genesis"}:
+            wd = await self.call(ctx, "watchdog", "recover", {"failed_skill": skill, "goal": goal, "error": result.summary},
+                                 job_id, depth, timeout=60)
             plan = loads(wd.data_json, {}) or {}
             if plan.get("action") in {"retry", "failover"}:
                 alt = plan.get("skill", skill)
-                store.emit(job_id, "watchdog", "RETRY_SCHEDULED", {"skill": alt, "reason": result.summary})
+                store.emit(job_id, "watchdog", "RETRY_SCHEDULED", {"skill": alt, "reason": result.summary[:200]})
                 result = await self.call(ctx, alt, goal, inputs, job_id, depth)
+        latency = time.time() - t0
 
+        # 1. provider confirmation: Verifier checks every piece of evidence, fail closed
         evidence = loads(result.evidence_json, []) or []
-        verdict = await self.call(ctx, "verifier", "verify", {"evidence": evidence, "status": result.status,
-                                                              "skill": skill, "summary": result.summary}, job_id, depth, timeout=120)
+        verdict = await self.call(ctx, "verifier", "verify", {"evidence": evidence, "status": result.status, "skill": result.skill},
+                                  job_id, depth, timeout=120)
         vdata = loads(verdict.data_json, {}) or {}
-        passed = bool(vdata.get("passed"))
-        if result.status in {TaskStatus.DELIVERED.value, TaskStatus.AWAITING_EXTERNAL.value} and passed:
-            result.status = TaskStatus.VERIFIED.value if result.status == TaskStatus.DELIVERED.value else result.status
-        elif result.status == TaskStatus.DELIVERED.value and not passed:
-            result.status = TaskStatus.REJECTED.value
-        result.evidence_json = dumps(vdata.get("evidence", evidence))
+        evidence = vdata.get("evidence", evidence)
+        data = loads(result.data_json, {}) or {}
 
-        op = "settle" if result.status in {TaskStatus.VERIFIED.value, TaskStatus.AWAITING_EXTERNAL.value} else "release"
+        # 2. outcome: seller's standing evidence requirements + this step's criteria, judged in code
+        seller = store.agent(result.skill) or target
+        all_criteria = list(seller["manifest"].get("criteria") or []) + list(criteria or [])
+        executed = result.status in {TaskStatus.DELIVERED.value, TaskStatus.AWAITING_EXTERNAL.value}
+        outcome = judge(all_criteria, data, evidence, result.status) if executed and all_criteria else \
+            {"passed": False, "results": [], "note": "no criteria" if executed else "not executed"}
+        claims = Claims(executed=executed, provider_confirmed=bool(vdata.get("provider_confirmed")),
+                        outcome_verified=bool(outcome["passed"]), simulated=bool(vdata.get("simulated")),
+                        notes=vdata.get("notes", [])[:6])
+        evidence_failed = bool(vdata.get("any_failed"))
+
+        # 3. money follows the outcome: pay only verified outcomes, release everything else
+        pay = executed and claims.outcome_verified and not evidence_failed
+        op = "settle" if pay else "release"
         settle = await self.call(ctx, "treasurer", op, {"op": op, "hold_id": hold_id, "task_id": result.task_id,
                                                          "payee_skill": result.skill, "amount": price, "payer_skill": self.skill},
-                                 job_id, depth, timeout=150)
+                                 job_id, depth, timeout=180)
         sdata = loads(settle.data_json, {}) or {}
-        d = loads(result.data_json, {}) or {}
-        d["_payment"] = sdata
-        d["_verifier"] = {"passed": passed, "notes": vdata.get("notes", [])}
-        result.data_json = dumps(d)
-        if op == "release":
-            result.price_fet = 0.0
-        store.emit(job_id, self.skill, "HIRE_CLOSED", {"skill": result.skill, "status": result.status,
+        claims.payment = sdata.get("state", PaymentState.RELEASED.value if op == "release" else PaymentState.FAILED.value)
+
+        # 4. reputation from judged outcomes only (never from the agent's own status)
+        if executed or result.status == TaskStatus.FAILED.value:
+            store.record_outcome(result.skill, claims.outcome_verified and not evidence_failed, latency)
+
+        if result.status in {TaskStatus.DELIVERED.value, TaskStatus.AWAITING_EXTERNAL.value}:
+            if evidence_failed:
+                result.status = TaskStatus.REJECTED.value
+            elif claims.outcome_verified:
+                result.status = TaskStatus.VERIFIED.value if result.status == TaskStatus.DELIVERED.value else TaskStatus.AWAITING_EXTERNAL.value
+            else:
+                result.status = "unverified"
+        result.evidence_json = dumps(evidence)
+        data.update({"_claims": claims.model_dump(), "_verifier": {"notes": vdata.get("notes", [])}, "_outcome": outcome,
+                     "_payment": sdata})
+        result.data_json = dumps(data)
+        result.price_fet = price if claims.payment in {PaymentState.SETTLED_ONCHAIN.value, PaymentState.SETTLED_TEST.value,
+                                                       PaymentState.SETTLED_SIMULATED.value} else 0.0
+        store.emit(job_id, self.skill, "HIRE_CLOSED", {"skill": result.skill, "status": result.status, "claims": claims.model_dump(),
                                                       "paid": result.price_fet, "parent": parent_task}, task_id=result.task_id)
         return result
 
     async def ping(self, ctx: Context, address: str, timeout: int = 8) -> bool:
         nonce = uuid4().hex
-        fut = asyncio.get_running_loop().create_future()
-        _pending["ping:" + nonce] = fut
+        fut = _future("ping:" + nonce)
         await ctx.send(address, HealthPing(nonce=nonce))
         try:
             await asyncio.wait_for(fut, timeout)
@@ -404,7 +627,3 @@ class EvoAgent:
                 "_Want this done end to end with other specialists? Ask **EVORYN**._"
         store.save_job(job_id, sender, res.status, {"outcome": text[:200]})
         await ctx.send(sender, text_msg(reply))
-
-
-def is_coroutine_fn(f) -> bool:
-    return inspect.iscoroutinefunction(f)

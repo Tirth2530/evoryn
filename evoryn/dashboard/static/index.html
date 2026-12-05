@@ -6,253 +6,328 @@
 <title>EVORYN · Mission Control</title>
 <link rel="preconnect" href="https://fonts.googleapis.com" />
 <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+<script type="importmap">
+{ "imports": {
+  "three": "/static/vendor/three.module.js",
+  "three/addons/": "/static/vendor/addons/"
+} }
+</script>
 <style>
-  :root {
-    --bg: #07080c; --panel: #0d0f16; --panel2: #11141d; --line: #1c2030; --text: #e8eaf2; --mute: #7d8399;
-    --violet: #8b6cff; --cyan: #38e1c9; --amber: #ffb547; --red: #ff5d6c; --green: #4be08a; --pink: #ff6ad5;
-  }
+  :root { --bg:#05060a; --panel:rgba(12,14,22,.82); --line:rgba(120,130,170,.16); --text:#e9ebf4; --mute:#7f869e;
+          --violet:#8b6cff; --cyan:#38e1c9; --amber:#ffb547; --red:#ff5d6c; --green:#4be08a; --pink:#ff6ad5; }
   * { box-sizing: border-box; }
-  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); font-family: "Space Grotesk", system-ui, sans-serif; }
-  body { background:
-      radial-gradient(1200px 600px at 75% -10%, rgba(139,108,255,.13), transparent 60%),
-      radial-gradient(900px 500px at -10% 110%, rgba(56,225,201,.08), transparent 60%), var(--bg); }
-  .mono { font-family: "JetBrains Mono", monospace; }
-  header { display: flex; align-items: center; gap: 18px; padding: 16px 26px; border-bottom: 1px solid var(--line); backdrop-filter: blur(8px); }
-  .logo { font-weight: 700; letter-spacing: .32em; font-size: 18px; display: flex; align-items: center; gap: 12px; }
-  .orb { width: 26px; height: 26px; border-radius: 50%; background: conic-gradient(from 210deg, var(--violet), var(--cyan), var(--pink), var(--violet)); box-shadow: 0 0 24px rgba(139,108,255,.55); animation: spin 9s linear infinite; }
-  @keyframes spin { to { transform: rotate(360deg); } }
-  .tag { color: var(--mute); font-size: 13px; letter-spacing: .02em; }
-  .pills { margin-left: auto; display: flex; gap: 8px; flex-wrap: wrap; }
-  .pill { font-size: 12px; padding: 6px 10px; border-radius: 999px; border: 1px solid var(--line); background: var(--panel); color: var(--mute); display: flex; gap: 6px; align-items: center; }
-  .pill b { color: var(--text); font-weight: 600; }
-  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--mute); }
-  .dot.on { background: var(--green); box-shadow: 0 0 8px var(--green); }
-  .dot.off { background: #3a3f52; }
-  main { display: grid; grid-template-columns: 1.35fr 1fr; grid-template-rows: minmax(0,1.15fr) minmax(0,1fr); gap: 16px; padding: 16px 26px 26px; height: calc(100vh - 64px); }
-  .card { background: linear-gradient(180deg, var(--panel), #0a0c12); border: 1px solid var(--line); border-radius: 18px; overflow: hidden; display: flex; flex-direction: column; min-height: 0; }
-  .card h2 { margin: 0; font-size: 12px; letter-spacing: .22em; text-transform: uppercase; color: var(--mute); font-weight: 600; padding: 14px 18px; border-bottom: 1px solid var(--line); display: flex; align-items: center; gap: 10px; }
-  .card h2 .count { margin-left: auto; color: var(--text); letter-spacing: 0; font-size: 12px; }
-  #graphCard { grid-row: span 2; position: relative; }
-  #graph { flex: 1; width: 100%; min-height: 0; }
-  .legend { position: absolute; left: 18px; bottom: 14px; display: flex; gap: 14px; font-size: 11px; color: var(--mute); }
-  .legend i { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 6px; vertical-align: -1px; }
-  #inspect { position: absolute; right: 16px; top: 60px; width: 290px; background: rgba(13,15,22,.92); border: 1px solid var(--line); border-radius: 14px; padding: 14px; font-size: 12.5px; display: none; backdrop-filter: blur(10px); }
-  #inspect .n { font-size: 15px; font-weight: 600; margin-bottom: 4px; }
-  #inspect .a { color: var(--mute); word-break: break-all; font-size: 11px; margin: 6px 0; }
-  .feed { overflow-y: auto; flex: 1; padding: 6px 0; }
-  .ev { display: grid; grid-template-columns: 62px 120px 1fr; gap: 10px; padding: 7px 18px; font-size: 12.5px; border-bottom: 1px solid rgba(28,32,48,.5); animation: rise .35s ease; }
-  @keyframes rise { from { opacity: 0; transform: translateY(6px); } }
-  .ev .t { color: var(--mute); font-size: 11px; }
-  .ev .ag { color: var(--cyan); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .ev .ty { font-weight: 600; font-size: 11px; letter-spacing: .04em; }
-  .ev .d { color: var(--mute); font-size: 12px; margin-top: 2px; }
-  .ty.money { color: var(--amber); } .ty.ok { color: var(--green); } .ty.bad { color: var(--red); } .ty.gen { color: var(--pink); } .ty.flow { color: var(--violet); }
-  .bottom { display: grid; grid-template-columns: 1fr; gap: 16px; min-height: 0; }
-  .jobs { overflow-y: auto; }
-  .job { padding: 12px 18px; border-bottom: 1px solid var(--line); cursor: pointer; transition: background .15s; }
-  .job:hover, .job.sel { background: var(--panel2); }
-  .job .o { font-size: 13.5px; }
-  .job .m { color: var(--mute); font-size: 11.5px; margin-top: 4px; display: flex; gap: 10px; }
-  .st { padding: 2px 8px; border-radius: 6px; font-size: 10.5px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; }
-  .st.verified_complete { background: rgba(75,224,138,.12); color: var(--green); }
-  .st.partially_verified, .st.awaiting_external { background: rgba(255,181,71,.12); color: var(--amber); }
-  .st.running { background: rgba(139,108,255,.15); color: var(--violet); }
-  .st.blocked, .st.failed, .st.cancelled { background: rgba(255,93,108,.12); color: var(--red); }
-  .st.awaiting_consent, .st.draft { background: rgba(125,131,153,.15); color: var(--mute); }
-  table { width: 100%; border-collapse: collapse; font-size: 12px; }
-  td, th { padding: 8px 14px; border-bottom: 1px solid var(--line); text-align: left; }
-  th { color: var(--mute); font-weight: 500; font-size: 11px; letter-spacing: .08em; text-transform: uppercase; }
-  td a { color: var(--cyan); text-decoration: none; }
-  .scroll { overflow-y: auto; flex: 1; }
-  .empty { color: var(--mute); padding: 26px 18px; font-size: 13px; }
-  .chip { font-size: 10px; padding: 2px 6px; border-radius: 5px; background: rgba(255,106,213,.13); color: var(--pink); margin-left: 6px; }
-  .sim { color: var(--amber); font-size: 10.5px; }
-  .ver { color: var(--green); }
+  html, body { margin:0; height:100%; background:var(--bg); color:var(--text); font-family:"Space Grotesk",system-ui,sans-serif; overflow:hidden; }
+  .mono { font-family:"JetBrains Mono",monospace; }
+  #scene { position:fixed; inset:0; }
+  .glass { background:var(--panel); border:1px solid var(--line); border-radius:16px; backdrop-filter:blur(14px); }
+  header { position:fixed; top:14px; left:14px; right:14px; height:56px; display:flex; align-items:center; gap:16px; padding:0 18px; z-index:5; }
+  .logo { font-weight:700; letter-spacing:.34em; display:flex; align-items:center; gap:12px; }
+  .orb { width:24px; height:24px; border-radius:50%; background:conic-gradient(from 210deg,var(--violet),var(--cyan),var(--pink),var(--violet)); box-shadow:0 0 22px rgba(139,108,255,.6); animation:spin 9s linear infinite; }
+  @keyframes spin { to { transform:rotate(360deg); } }
+  .tabs { display:flex; gap:4px; margin-left:12px; background:rgba(255,255,255,.03); padding:4px; border-radius:11px; border:1px solid var(--line); }
+  .tab { padding:7px 13px; border-radius:8px; font-size:12.5px; color:var(--mute); cursor:pointer; letter-spacing:.04em; }
+  .tab.on { background:rgba(139,108,255,.18); color:var(--text); }
+  .pills { margin-left:auto; display:flex; gap:7px; flex-wrap:wrap; justify-content:flex-end; }
+  .pill { font-size:11.5px; padding:5px 10px; border-radius:999px; border:1px solid var(--line); color:var(--mute); background:rgba(0,0,0,.25); white-space:nowrap; }
+  .pill b { color:var(--text); font-weight:600; }
+  .pill.sim b { color:var(--amber); }
+  #left { position:fixed; left:14px; top:84px; bottom:96px; width:330px; display:flex; flex-direction:column; gap:12px; z-index:4; }
+  #right { position:fixed; right:14px; top:84px; bottom:96px; width:380px; display:flex; flex-direction:column; gap:12px; z-index:4; }
+  .card { display:flex; flex-direction:column; min-height:0; overflow:hidden; }
+  .card h3 { margin:0; padding:12px 16px; font-size:10.5px; letter-spacing:.24em; color:var(--mute); font-weight:600; border-bottom:1px solid var(--line); display:flex; gap:8px; align-items:center; }
+  .card h3 span { margin-left:auto; letter-spacing:0; color:var(--text); font-size:11px; }
+  .scroll { overflow-y:auto; flex:1; }
+  .scroll::-webkit-scrollbar { width:6px; } .scroll::-webkit-scrollbar-thumb { background:#222842; border-radius:4px; }
+  .ev { padding:7px 16px; border-bottom:1px solid rgba(120,130,170,.07); font-size:12px; animation:rise .3s ease; }
+  @keyframes rise { from { opacity:0; transform:translateY(5px); } }
+  .ev .h { display:flex; gap:8px; align-items:baseline; } .ev .t { color:var(--mute); font-size:10.5px; }
+  .ev .a { color:var(--cyan); } .ev .ty { font-weight:600; font-size:10.5px; letter-spacing:.05em; margin-left:auto; }
+  .ev .d { color:var(--mute); margin-top:2px; font-size:11.5px; line-height:1.35; word-break:break-word; }
+  .money { color:var(--amber); } .good { color:var(--green); } .bad { color:var(--red); } .gen { color:var(--pink); } .flow { color:var(--violet); }
+  .job { padding:10px 16px; border-bottom:1px solid var(--line); cursor:pointer; font-size:12.5px; }
+  .job:hover, .job.sel { background:rgba(139,108,255,.08); }
+  .job .m { color:var(--mute); font-size:10.5px; margin-top:4px; display:flex; gap:8px; align-items:center; }
+  .st { padding:2px 7px; border-radius:5px; font-size:9.5px; font-weight:700; letter-spacing:.05em; text-transform:uppercase; }
+  .st.verified_complete,.st.verified { background:rgba(75,224,138,.13); color:var(--green); }
+  .st.partially_verified,.st.awaiting_external { background:rgba(255,181,71,.13); color:var(--amber); }
+  .st.running,.st.pending { background:rgba(139,108,255,.16); color:var(--violet); }
+  .st.blocked,.st.failed,.st.cancelled,.st.rejected,.st.unverified { background:rgba(255,93,108,.13); color:var(--red); }
+  .st.awaiting_consent,.st.draft { background:rgba(127,134,158,.15); color:var(--mute); }
+  #detail { padding:14px 16px; font-size:12.5px; line-height:1.5; }
+  #detail .n { font-size:17px; font-weight:600; } #detail .addr { color:var(--mute); font-size:10.5px; word-break:break-all; margin:6px 0 10px; }
+  .kv { display:grid; grid-template-columns:110px 1fr; gap:5px 10px; font-size:12px; } .kv div:nth-child(odd) { color:var(--mute); }
+  .chip { display:inline-block; font-size:10px; padding:2px 7px; border-radius:5px; background:rgba(56,225,201,.1); color:var(--cyan); margin:2px 3px 0 0; }
+  .vrow { display:flex; gap:8px; align-items:center; font-size:11.5px; padding:4px 0; border-bottom:1px dashed var(--line); }
+  #dag { width:100%; }
+  .claims { display:flex; gap:3px; } .cl { width:16px; height:16px; border-radius:4px; font-size:9px; display:grid; place-items:center; font-weight:700; background:rgba(127,134,158,.15); color:var(--mute); }
+  .cl.y { background:rgba(75,224,138,.18); color:var(--green); } .cl.s { background:rgba(255,181,71,.18); color:var(--amber); }
+  #timeline { position:fixed; left:14px; right:14px; bottom:14px; height:68px; z-index:5; display:flex; align-items:center; gap:14px; padding:0 18px; }
+  #timeline button { background:rgba(139,108,255,.18); color:var(--text); border:1px solid var(--line); border-radius:10px; padding:8px 14px; font-family:inherit; cursor:pointer; }
+  #timeline button:disabled { opacity:.4; cursor:default; }
+  #scrub { flex:1; accent-color:var(--violet); }
+  #tlabel { font-size:12px; color:var(--mute); min-width:260px; text-align:right; }
+  .label3d { font-size:11px; color:#aab0c8; white-space:nowrap; pointer-events:none; text-shadow:0 0 6px #000; }
+  .label3d.core { font-size:13px; font-weight:700; color:#fff; letter-spacing:.2em; }
+  .label3d.gen { color:var(--pink); }
+  #auth { position:fixed; inset:0; display:none; place-items:center; z-index:10; background:rgba(5,6,10,.9); }
+  #auth .glass { padding:26px; width:380px; } #auth input { width:100%; margin-top:12px; padding:10px; background:#0c0f19; border:1px solid var(--line); color:var(--text); border-radius:8px; font-family:inherit; }
+  .legend { position:fixed; left:360px; bottom:96px; z-index:4; font-size:11px; color:var(--mute); display:flex; gap:14px; padding:8px 12px; }
+  .legend i { display:inline-block; width:9px; height:9px; border-radius:50%; margin-right:5px; vertical-align:-1px; }
 </style>
 </head>
 <body>
-<header>
+<div id="scene"></div>
+<header class="glass">
   <div class="logo"><div class="orb"></div>EVORYN</div>
-  <div class="tag">Mission Control · the agent economy behind your outcomes</div>
+  <div class="tabs"><div class="tab on" data-v="workforce">Workforce</div><div class="tab" data-v="economy">Economy</div><div class="tab" data-v="evolution">Evolution</div></div>
   <div class="pills" id="pills"></div>
 </header>
-<main>
-  <section class="card" id="graphCard">
-    <h2>Workforce <span class="count" id="agentCount"></span></h2>
-    <svg id="graph"></svg>
-    <div id="inspect"></div>
-    <div class="legend">
-      <span><i style="background:var(--violet)"></i>EVORYN</span>
-      <span><i style="background:var(--cyan)"></i>Specialist</span>
-      <span><i style="background:var(--amber)"></i>Infrastructure</span>
-      <span><i style="background:var(--pink)"></i>Built by Genesis</span>
-    </div>
-  </section>
-  <section class="card" style="min-height:0">
-    <h2>Live ledger <span class="count" id="evCount"></span></h2>
-    <div class="feed" id="feed"><div class="empty">Waiting for the first job. Talk to EVORYN in ASI:One.</div></div>
-  </section>
-  <section class="bottom">
-    <section class="card" style="min-height:0">
-      <h2>Jobs &amp; money <span class="count" id="spend"></span></h2>
-      <div class="scroll">
-        <div class="jobs" id="jobs"></div>
-        <table id="pays"></table>
-      </div>
-    </section>
-  </section>
-</main>
-<script>
+<div id="left">
+  <section class="card glass" style="flex:1.2"><h3>LIVE LEDGER <span id="evc"></span></h3><div class="scroll" id="feed"><div class="ev"><div class="d">Waiting for the first job. Talk to EVORYN in ASI:One.</div></div></div></section>
+  <section class="card glass" style="flex:1"><h3>JOBS <span id="jobc"></span></h3><div class="scroll" id="jobs"></div></section>
+</div>
+<div id="right">
+  <section class="card glass" style="flex:1"><h3 id="dtitle">INSPECTOR <span>click an agent or a job</span></h3><div class="scroll"><div id="detail"><div style="color:var(--mute)">Every line and pulse in the scene is an observed message, payment or version change from the backend. Nothing is animated for show.</div></div></div></section>
+</div>
+<div class="legend glass"><span><i style="background:var(--violet)"></i>EVORYN</span><span><i style="background:var(--cyan)"></i>specialist</span><span><i style="background:var(--amber)"></i>infrastructure</span><span><i style="background:var(--pink)"></i>built by Genesis</span><span style="color:#ffd37a">— payment</span><span style="color:#b9a6ff">— task</span></div>
+<div id="timeline" class="glass">
+  <button id="live">● Live</button><button id="play" disabled>▶ Replay job</button>
+  <input type="range" id="scrub" min="0" max="1000" value="1000" disabled />
+  <div id="tlabel" class="mono">live</div>
+</div>
+<div id="auth"><div class="glass"><div style="font-weight:600">Mission Control token</div><div style="color:var(--mute);font-size:12px;margin-top:6px">Printed by <span class="mono">python run.py</span>. Local only.</div><input id="tok" placeholder="paste token" /></div></div>
+
+<script type="module">
+import * as THREE from "three";
+import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import { CSS2DRenderer, CSS2DObject } from "three/addons/renderers/CSS2DRenderer.js";
+
 const $ = s => document.querySelector(s);
-let state = { agents: [] }, lastEvent = 0, selectedJob = null, pos = {};
-const svg = $("#graph");
-const NS = "http://www.w3.org/2000/svg";
-const color = a => a.core ? "var(--violet)" : a.generated ? "var(--pink)" : a.infra ? "var(--amber)" : "var(--cyan)";
-const short = s => (s || "").replace("EVORYN ", "");
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const qp = new URLSearchParams(location.search);
+if (qp.get("token")) { sessionStorage.setItem("evtok", qp.get("token")); history.replaceState(null, "", location.pathname); }
+let TOKEN = sessionStorage.getItem("evtok") || "";
+async function api(path) {
+  const r = await fetch(path, { headers: { "X-Evoryn-Token": TOKEN } });
+  if (r.status === 401) { $("#auth").style.display = "grid"; throw new Error("auth"); }
+  return r.json();
+}
+$("#tok").addEventListener("change", e => { TOKEN = e.target.value.trim(); sessionStorage.setItem("evtok", TOKEN); $("#auth").style.display = "none"; boot(); });
+
+// ------------------------------------------------------------------ scene
+const host = $("#scene");
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2)); renderer.setSize(innerWidth, innerHeight); host.appendChild(renderer.domElement);
+const labels = new CSS2DRenderer(); labels.setSize(innerWidth, innerHeight); labels.domElement.style.position = "fixed"; labels.domElement.style.inset = "0"; labels.domElement.style.pointerEvents = "none"; host.appendChild(labels.domElement);
+const scene = new THREE.Scene(); scene.fog = new THREE.FogExp2(0x05060a, 0.012);
+const camera = new THREE.PerspectiveCamera(50, innerWidth / innerHeight, 0.1, 500); camera.position.set(0, 26, 58);
+const controls = new OrbitControls(camera, renderer.domElement); controls.enableDamping = true; controls.autoRotate = true; controls.autoRotateSpeed = 0.35; controls.maxDistance = 120; controls.minDistance = 12;
+scene.add(new THREE.AmbientLight(0x8890b0, 0.6)); const key = new THREE.PointLight(0x8b6cff, 220, 120); key.position.set(0, 14, 0); scene.add(key);
+{ const g = new THREE.BufferGeometry(), n = 1600, p = new Float32Array(n * 3); for (let i = 0; i < n * 3; i++) p[i] = (Math.random() - .5) * 320; g.setAttribute("position", new THREE.BufferAttribute(p, 3)); scene.add(new THREE.Points(g, new THREE.PointsMaterial({ color: 0x39406a, size: .35 }))); }
+for (const r of [7, 14, 19.5]) { const ring = new THREE.Mesh(new THREE.RingGeometry(r - .02, r + .02, 128), new THREE.MeshBasicMaterial({ color: 0x1d2236, side: THREE.DoubleSide, transparent: true, opacity: .7 })); ring.rotation.x = -Math.PI / 2; scene.add(ring); }
+
+const COLORS = { core: 0x8b6cff, spec: 0x38e1c9, infra: 0xffb547, gen: 0xff6ad5 };
+const MSG_COLORS = { TaskRequest: 0xb9a6ff, TaskResult: 0x38e1c9, CallForProposals: 0x6b7394, SettlementDue: 0xffd37a, RequestPayment: 0xffd37a, CommitPayment: 0xffb547, CompletePayment: 0x4be08a, CancelPayment: 0xff5d6c };
+const nodes = new Map(); let state = { agents: [] }, view = "workforce";
+const glowTex = (() => { const c = document.createElement("canvas"); c.width = c.height = 128; const x = c.getContext("2d"); const g = x.createRadialGradient(64, 64, 0, 64, 64, 64); g.addColorStop(0, "rgba(255,255,255,1)"); g.addColorStop(.25, "rgba(255,255,255,.35)"); g.addColorStop(1, "rgba(255,255,255,0)"); x.fillStyle = g; x.fillRect(0, 0, 128, 128); return new THREE.CanvasTexture(c); })();
+const kindOf = a => a.core ? "core" : a.generated ? "gen" : a.infra ? "infra" : "spec";
+
+function makeNode(a) {
+  const k = kindOf(a), col = COLORS[k], r = k === "core" ? 2.1 : k === "infra" ? 0.9 : 0.75;
+  const g = new THREE.Group();
+  const mesh = new THREE.Mesh(new THREE.SphereGeometry(r, 40, 40), new THREE.MeshStandardMaterial({ color: 0x0b0d16, emissive: col, emissiveIntensity: k === "core" ? .9 : .55, roughness: .35, metalness: .2 }));
+  const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: glowTex, color: col, transparent: true, opacity: .55, depthWrite: false, blending: THREE.AdditiveBlending })); sprite.scale.setScalar(r * 5.2);
+  g.add(sprite, mesh); mesh.userData.skill = a.skill;
+  const el = document.createElement("div"); el.className = "label3d " + (k === "core" ? "core" : k === "gen" ? "gen" : ""); el.textContent = k === "core" ? "EVORYN" : a.name.replace("EVORYN ", "");
+  const lab = new CSS2DObject(el); lab.position.set(0, -(r + 1.1), 0); g.add(lab);
+  const sats = new THREE.Group(); g.add(sats);
+  scene.add(g);
+  const n = { a, g, mesh, sprite, sats, target: new THREE.Vector3(), scale: 0.01, targetScale: 1, born: performance.now() };
+  if (k === "gen") { const src = nodes.get("genesis"); if (src) g.position.copy(src.g.position); burst(src ? src.g.position : new THREE.Vector3(), col); }
+  nodes.set(a.skill, n); return n;
+}
 
 function layout() {
-  const W = svg.clientWidth, H = svg.clientHeight, cx = W / 2, cy = H / 2 - 10;
-  const R = Math.min(W, H) / 2 - 70;
-  const core = state.agents.filter(a => a.core), infra = state.agents.filter(a => a.infra && !a.core),
-    spec = state.agents.filter(a => !a.infra && !a.core && !a.generated), gen = state.agents.filter(a => a.generated);
-  pos = {};
-  core.forEach(a => pos[a.skill] = { x: cx, y: cy, r: 30 });
-  infra.forEach((a, i) => { const t = (i / infra.length) * Math.PI * 2 - Math.PI / 2; pos[a.skill] = { x: cx + Math.cos(t) * R * .42, y: cy + Math.sin(t) * R * .42, r: 15 }; });
-  spec.forEach((a, i) => { const t = (i / spec.length) * Math.PI * 2 - Math.PI / 2 + .2; pos[a.skill] = { x: cx + Math.cos(t) * R * .86, y: cy + Math.sin(t) * R * .86, r: 13 }; });
-  const step = Math.PI * 2 / Math.max(spec.length, 1);
-  gen.forEach((a, i) => { const t = -Math.PI / 2 + .2 + step * (i * 2 + 1.5); pos[a.skill] = { x: cx + Math.cos(t) * R * 1.1, y: cy + Math.sin(t) * R * 1.1, r: 14 }; });
+  const list = state.agents, infra = list.filter(a => a.infra && !a.core), spec = list.filter(a => !a.infra && !a.core && !a.generated), gen = list.filter(a => a.generated);
+  const earn = a => (a.earnings?.onchain || 0) + (a.earnings?.test || 0) + (a.earnings?.simulated || 0);
+  const maxE = Math.max(.001, ...list.map(earn));
+  const place = (arr, R, y, off = 0) => arr.forEach((a, i) => { const t = (i / Math.max(arr.length, 1)) * Math.PI * 2 + off; const n = nodes.get(a.skill); if (n) n.target.set(Math.cos(t) * R, y + (view === "workforce" ? Math.sin(t * 3) * .6 : 0), Math.sin(t) * R); });
+  const core = nodes.get("evoryn"); if (core) core.target.set(0, 0, 0);
+  place(infra, 7, 0, .3); place(spec, 14, 0);
+  // Genesis agents arc across the FRONT of the scene (toward the camera) so new ones are never hidden by panels
+  gen.forEach((a, i) => { const t = Math.PI / 2 + (i - (gen.length - 1) / 2) * 0.32; const n = nodes.get(a.skill); const R = view === "evolution" ? 23 : 19.5;
+    if (n) n.target.set(Math.cos(t) * R, view === "evolution" ? 6 : 3.2, Math.sin(t) * R); });
+  for (const [skill, n] of nodes) {
+    const a = n.a, k = kindOf(a);
+    n.targetScale = view === "economy" ? (k === "core" ? .8 : .55 + 1.6 * Math.sqrt(earn(a) / maxE)) : view === "evolution" ? (k === "gen" ? 1.6 : .55) : 1;
+    n.mesh.material.opacity = 1; n.mesh.material.emissiveIntensity = (view === "evolution" && k !== "gen" && k !== "core") ? .18 : (k === "core" ? .9 : .55);
+    n.sprite.material.opacity = a.status === "unreachable" ? .1 : (view === "evolution" && k !== "gen" ? .12 : .55);
+    // evolution: version satellites (active=green, retired=grey, rejected=red), stacked above the agent
+    n.sats.clear();
+    if (view === "evolution" && a.versions?.length) {
+      a.versions.forEach((v, i) => { const c = v.status === "active" ? 0x4be08a : v.status === "retired" ? 0x6b7394 : 0xff5d6c;
+        const m = new THREE.Mesh(new THREE.BoxGeometry(.5, .5, .5), new THREE.MeshBasicMaterial({ color: c, transparent: true, opacity: .9 })); m.position.set(0, 2 + i * .8, 0); n.sats.add(m); });
+    }
+  }
 }
 
-function drawGraph() {
-  layout();
-  svg.innerHTML = `<defs>
-    <radialGradient id="glow"><stop offset="0%" stop-color="#8b6cff" stop-opacity=".35"/><stop offset="100%" stop-color="#8b6cff" stop-opacity="0"/></radialGradient>
-    <filter id="blur"><feGaussianBlur stdDeviation="3"/></filter></defs>`;
-  const c = pos["evoryn"];
-  if (c) { const g = document.createElementNS(NS, "circle"); Object.entries({ cx: c.x, cy: c.y, r: 160, fill: "url(#glow)" }).forEach(([k, v]) => g.setAttribute(k, v)); svg.appendChild(g); }
-  const edges = document.createElementNS(NS, "g"); edges.id = "edges"; svg.appendChild(edges);
-  state.agents.forEach(a => {
-    const p = pos[a.skill]; if (!p || !c || a.core) return;
-    const l = document.createElementNS(NS, "line");
-    Object.entries({ x1: c.x, y1: c.y, x2: p.x, y2: p.y, stroke: "#1c2030", "stroke-width": 1 }).forEach(([k, v]) => l.setAttribute(k, v));
-    edges.appendChild(l);
-    (a.subcontracts || []).forEach(s => { const q = pos[s]; if (!q) return;
-      const e = document.createElementNS(NS, "path");
-      e.setAttribute("d", `M${p.x},${p.y} Q${(p.x + q.x) / 2 + (c.x - (p.x + q.x) / 2) * .35},${(p.y + q.y) / 2 + (c.y - (p.y + q.y) / 2) * .35} ${q.x},${q.y}`);
-      Object.entries({ stroke: "#232a40", fill: "none", "stroke-dasharray": "3 4" }).forEach(([k, v]) => e.setAttribute(k, v)); edges.appendChild(e); });
-  });
-  state.agents.forEach(a => {
-    const p = pos[a.skill]; if (!p) return;
-    const g = document.createElementNS(NS, "g"); g.style.cursor = "pointer"; g.id = "n_" + a.skill;
-    const halo = document.createElementNS(NS, "circle");
-    Object.entries({ cx: p.x, cy: p.y, r: p.r + 7, fill: color(a), opacity: a.status === "online" ? .12 : .04, filter: "url(#blur)" }).forEach(([k, v]) => halo.setAttribute(k, v));
-    const n = document.createElementNS(NS, "circle");
-    Object.entries({ cx: p.x, cy: p.y, r: p.r, fill: "#0d0f16", stroke: color(a), "stroke-width": a.core ? 2.5 : 1.6, opacity: a.status === "unreachable" ? .35 : 1 }).forEach(([k, v]) => n.setAttribute(k, v));
-    const t = document.createElementNS(NS, "text");
-    Object.entries({ x: p.x, y: p.y + p.r + 15, "text-anchor": "middle", fill: a.core ? "#e8eaf2" : "#9aa0b6", "font-size": a.core ? 13 : 11, "font-weight": a.core ? 700 : 500 }).forEach(([k, v]) => t.setAttribute(k, v));
-    t.textContent = a.core ? "EVORYN" : short(a.name);
-    if (a.registered) { const r = document.createElementNS(NS, "circle"); Object.entries({ cx: p.x + p.r * .72, cy: p.y - p.r * .72, r: 3.2, fill: "var(--green)" }).forEach(([k, v]) => r.setAttribute(k, v)); g.appendChild(r); }
-    g.append(halo, n, t);
-    g.onclick = () => inspect(a);
-    svg.appendChild(g);
-  });
+// edges from observed messages
+const flights = [];
+function arc(fromSkill, toSkill, kind) {
+  const A = nodes.get(fromSkill), B = nodes.get(toSkill); if (!A || !B || A === B) return;
+  const col = MSG_COLORS[kind] ?? 0x8b6cff, p0 = A.g.position.clone(), p2 = B.g.position.clone();
+  const mid = p0.clone().add(p2).multiplyScalar(.5); mid.y += 3 + p0.distanceTo(p2) * .18;
+  const curve = new THREE.QuadraticBezierCurve3(p0, mid, p2);
+  const line = new THREE.Line(new THREE.BufferGeometry().setFromPoints(curve.getPoints(40)), new THREE.LineBasicMaterial({ color: col, transparent: true, opacity: kind === "CallForProposals" ? .25 : .8, blending: THREE.AdditiveBlending }));
+  const dot = new THREE.Sprite(new THREE.SpriteMaterial({ map: glowTex, color: col, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending })); dot.scale.setScalar(/Payment|Settlement/.test(kind) ? 1.6 : 1.1);
+  scene.add(line, dot); flights.push({ curve, line, dot, t0: performance.now(), dur: 1100 });
+}
+function burst(pos, col) {
+  for (let i = 0; i < 26; i++) { const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: glowTex, color: col, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending })); s.scale.setScalar(.7); s.position.copy(pos);
+    const v = new THREE.Vector3(Math.random() - .5, Math.random() - .2, Math.random() - .5).normalize().multiplyScalar(.12 + Math.random() * .1); scene.add(s); flights.push({ burst: s, v, t0: performance.now(), dur: 1600 }); }
 }
 
-function inspect(a) {
-  const el = $("#inspect");
-  el.style.display = "block";
-  el.innerHTML = `<div class="n">${esc(a.name)} ${a.generated ? '<span class="chip">genesis</span>' : ""}</div>
-    <div style="color:var(--mute)">${esc(a.tagline)}</div>
-    <div class="a mono">${esc(a.address)}</div>
-    <div>Price <b>${a.price} FET</b> · ${a.registered ? '<span class="ver">on Agentverse</span>' : '<span style="color:var(--mute)">local</span>'} · ${esc(a.status)}</div>
-    ${(a.real || []).length ? `<div style="margin-top:8px;color:var(--green)">Real: ${a.real.map(esc).join("; ")}</div>` : ""}
-    ${(a.sandbox || []).length ? `<div style="margin-top:4px" class="sim">Sandbox: ${a.sandbox.map(esc).join("; ")}</div>` : ""}
-    <div style="margin-top:10px;text-align:right"><a href="#" onclick="this.closest('#inspect').style.display='none';return false" style="color:var(--mute)">close</a></div>`;
-}
+const ray = new THREE.Raycaster(), mouse = new THREE.Vector2();
+renderer.domElement.addEventListener("click", e => {
+  mouse.set(e.clientX / innerWidth * 2 - 1, -(e.clientY / innerHeight) * 2 + 1); ray.setFromCamera(mouse, camera);
+  const hit = ray.intersectObjects([...nodes.values()].map(n => n.mesh))[0]; if (hit) inspectAgent(hit.object.userData.skill);
+});
 
-function pulse(from, to, col) {
-  const a = pos[from], b = pos[to]; if (!a || !b) return;
-  const dot = document.createElementNS(NS, "circle");
-  Object.entries({ r: 4, fill: col, cx: a.x, cy: a.y }).forEach(([k, v]) => dot.setAttribute(k, v));
-  dot.style.filter = `drop-shadow(0 0 6px ${col})`;
-  svg.appendChild(dot);
-  const t0 = performance.now(), dur = 900;
-  (function step(t) { const k = Math.min(1, (t - t0) / dur), e = k < .5 ? 2 * k * k : 1 - Math.pow(-2 * k + 2, 2) / 2;
-    dot.setAttribute("cx", a.x + (b.x - a.x) * e); dot.setAttribute("cy", a.y + (b.y - a.y) * e);
-    if (k < 1) requestAnimationFrame(step); else dot.remove(); })(t0);
-  const n = document.querySelector(`#n_${to} circle:nth-of-type(2)`);
-  if (n) { n.animate([{ strokeWidth: 5 }, { strokeWidth: 1.6 }], { duration: 900 }); }
+function animate(now) {
+  requestAnimationFrame(animate);
+  for (const n of nodes.values()) { n.g.position.lerp(n.target, .06); n.scale += (n.targetScale - n.scale) * .08; n.g.scale.setScalar(n.scale); }
+  for (let i = flights.length - 1; i >= 0; i--) { const f = flights[i], k = Math.min(1, (now - f.t0) / f.dur);
+    if (f.burst) { f.burst.position.add(f.v); f.burst.material.opacity = 1 - k; if (k >= 1) { scene.remove(f.burst); flights.splice(i, 1); } continue; }
+    f.dot.position.copy(f.curve.getPoint(Math.min(1, k))); f.line.material.opacity = Math.max(0, (f.line.material.opacity) * (k < 1 ? 1 : .94));
+    if (k >= 1 && f.line.material.opacity < .02) { scene.remove(f.line, f.dot); flights.splice(i, 1); } else if (k >= 1) f.dot.visible = false; }
+  controls.update(); renderer.render(scene, camera); labels.render(scene, camera);
 }
+requestAnimationFrame(animate);
+addEventListener("resize", () => { camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); renderer.setSize(innerWidth, innerHeight); labels.setSize(innerWidth, innerHeight); });
+document.querySelectorAll(".tab").forEach(t => t.onclick = () => { document.querySelectorAll(".tab").forEach(x => x.classList.remove("on")); t.classList.add("on"); view = t.dataset.v; layout(); });
 
-const TYPE_CLASS = t => /PAY|FUND|BUDGET/.test(t) ? "money" : /PASSED|SETTLED|PUBLISHED|APPROVED|CLOSED/.test(t) ? "ok" : /FAIL|BLOCK|TIMEOUT|REVOKED|INJECTION|REJECT/.test(t) ? "bad" : /AGENT_|TEST|GENESIS|STATIC/.test(t) ? "gen" : "flow";
+// ------------------------------------------------------------------ data
+const cls = t => /PAY|FUND|BUDGET|INVOICE/.test(t) ? "money" : /PASSED|SETTLED|PUBLISHED|APPROVED|CLOSED|EVOLVED|RECOVERY|AWARD/.test(t) ? "good" : /FAIL|BLOCK|TIMEOUT|REVOKED|INJECTION|REJECT|CHAOS|DISPUTED/.test(t) ? "bad" : /AGENT_|TEST|TOURNAMENT|ARCHETYPE|GENESIS/.test(t) ? "gen" : "flow";
 function describe(e) {
   const d = e.detail || {};
-  if (e.type === "TASK_OFFER") return `hires ${d.to}: ${d.goal || ""}`;
-  if (e.type === "PAYMENT_SETTLED") return `${d.amount} FET → ${d.payee} via ${d.rail}${d.verified ? " ✓ chain" : ""}`;
-  if (e.type === "FUNDS_RESERVED") return `${d.amount} FET held for ${d.payee} (cap ${d.cap})`;
-  if (e.type === "DELIVERABLE_SUBMITTED") return `${d.status}: ${d.summary || ""}`;
-  if (e.type === "VERIFICATION_PASSED" || e.type === "VERIFICATION_FAILED") return (d.notes || []).slice(0, 2).join(" · ");
-  if (e.type === "AGENT_PUBLISHED") return `${d.name} ${d.address?.slice(0, 18)}… hidden ${d.hidden}`;
-  if (e.type === "TEST_ROUND") return `round ${d.round}: visible ${d.visible}, hidden ${d.hidden}`;
-  if (e.type === "GOAL_RECEIVED") return d.text;
-  return Object.entries(d).slice(0, 3).map(([k, v]) => `${k}: ${typeof v === "object" ? JSON.stringify(v).slice(0, 60) : v}`).join(" · ");
+  switch (e.type) {
+    case "TASK_OFFER": return `→ ${d.to}: ${d.goal || ""}`;
+    case "MARKET_BIDS": return (d.bids || []).map(b => `${b.skill} ${b.price_fet}F rep ${(+b.reputation).toFixed(2)}${b.accepts ? "" : " ✗"}`).join(" · ");
+    case "MARKET_AWARD": return `${d.capability} → ${d.winner} @ ${d.price} FET`;
+    case "PAYMENT_SETTLED": return `${d.amount} FET → ${d.payee} · ${String(d.state).replace("settled_", "")}`;
+    case "FUNDS_RESERVED": return `${d.amount} FET held for ${d.payee}`;
+    case "EVIDENCE_CHECKED": return Object.entries(d.counts || {}).map(([k, v]) => `${v} ${k}`).join(", ");
+    case "HIRE_CLOSED": { const c = d.claims || {}; return `${d.skill}: ${d.status} · E${c.executed ? "✓" : "✗"} P${c.provider_confirmed ? "✓" : "✗"} O${c.outcome_verified ? "✓" : "✗"} $ ${c.payment}`; }
+    case "TOURNAMENT_ENTRY": return `candidate ${d.candidate}: hidden ${d.hidden} · ${d.latency_ms} ms`;
+    case "AGENT_PUBLISHED": return `${d.name} (${d.archetype}) v${d.version} · ${d.isolation}`;
+    case "AGENT_EVOLVED": return `${d.skill} v${d.from} → v${d.to} · ${d.challenger} vs ${d.incumbent}`;
+    case "RECOVERY": return `${d.step}: ${d.kind}${d.excluded ? " without " + d.excluded : ""} → ${d.result}`;
+    case "DELIVERABLE_SUBMITTED": return `${d.status}: ${d.summary || ""}`;
+    case "JOB_CLOSED": { const c = d.claims || {}; return `${d.status} · executed ${c.executed}/${c.steps} · confirmed ${c.provider_confirmed} · verified ${c.outcome_verified} · paid ${c.paid}`; }
+    case "GOAL_RECEIVED": return `new goal (${d.origin || "chat"})`;
+    default: return Object.entries(d).slice(0, 3).map(([k, v]) => `${k}: ${typeof v === "object" ? JSON.stringify(v).slice(0, 50) : v}`).join(" · ");
+  }
+}
+function feedRow(e, prepend = true) {
+  const div = document.createElement("div"); div.className = "ev";
+  div.innerHTML = `<div class="h"><span class="t mono">${new Date(e.at * 1000).toLocaleTimeString([], { hour12: false })}</span><span class="a">${esc(e.agent)}</span><span class="ty ${cls(e.type)}">${esc(e.type)}</span></div><div class="d">${esc(describe(e)).slice(0, 240)}</div>`;
+  const f = $("#feed"); prepend ? f.prepend(div) : f.append(div); while (f.children.length > 250) f.lastChild.remove();
 }
 
+let lastEv = 0, lastMsg = 0, mode = "live", first = true;
+async function refreshState() {
+  state = await api("/api/state");
+  for (const a of state.agents) { const n = nodes.get(a.skill) || makeNode(a); n.a = a; }
+  layout();
+  const s = state.spend, gen = state.agents.filter(a => a.generated).length;
+  $("#pills").innerHTML = [
+    `<span class="pill"><b>${state.agents.length}</b> agents</span>`, `<span class="pill"><b>${state.agents.filter(a => a.registered).length}</b> on Agentverse</span>`,
+    `<span class="pill"><b>${gen}</b> built by Genesis</span>`, `<span class="pill">on chain <b>${s.settled_onchain}</b> FET</span>`,
+    `<span class="pill sim">Stripe test <b>${s.settled_test}</b></span>`, `<span class="pill sim">simulated <b>${s.settled_simulated}</b></span>`,
+  ].join("");
+  $("#jobs").innerHTML = state.jobs.map(j => `<div class="job ${j.job_id === selJob ? "sel" : ""}" data-j="${j.job_id}"><div>${esc(j.outcome || j.job_id)}</div><div class="m"><span class="st ${j.status}">${esc(j.status.replace(/_/g, " "))}</span><span class="mono">${j.job_id}</span></div></div>`).join("") || `<div class="job" style="color:var(--mute)">No jobs yet.</div>`;
+  document.querySelectorAll(".job[data-j]").forEach(el => el.onclick = () => inspectJob(el.dataset.j));
+  $("#jobc").textContent = state.jobs.length;
+}
 async function poll() {
   try {
-    const evs = await (await fetch(`/api/events?after=${lastEvent}`)).json();
-    if (evs.length) {
-      const feed = $("#feed");
-      if (lastEvent === 0) feed.innerHTML = "";
-      evs.forEach(e => {
-        lastEvent = Math.max(lastEvent, e.id);
-        const div = document.createElement("div"); div.className = "ev";
-        div.innerHTML = `<div class="t mono">${new Date(e.at * 1000).toLocaleTimeString([], { hour12: false })}</div>
-          <div class="ag">${esc(e.agent)}</div>
-          <div><div class="ty ${TYPE_CLASS(e.type)}">${esc(e.type)}</div><div class="d">${esc(describe(e)).slice(0, 220)}</div></div>`;
-        feed.prepend(div);
-        if (e.type === "TASK_OFFER" && e.detail?.to) pulse(e.agent, e.detail.to, "#8b6cff");
-        if (e.type === "PAYMENT_SETTLED" && e.detail?.payee) pulse("treasurer", e.detail.payee, "#ffb547");
-      });
-      while (feed.children.length > 250) feed.lastChild.remove();
-      $("#evCount").textContent = `${lastEvent} events`;
+    if (mode === "live") {
+      const evs = await api(`/api/events?after=${lastEv}`);
+      if (evs.length && first) $("#feed").innerHTML = "";
+      first = false;
+      let refresh = false;
+      for (const e of evs) { lastEv = Math.max(lastEv, e.id); feedRow(e); if (/AGENT_PUBLISHED|AGENT_EVOLVED|JOB_CLOSED|CONTRACT_APPROVED/.test(e.type)) refresh = true; }
+      $("#evc").textContent = `${lastEv}`;
+      const msgs = await api(`/api/messages?after=${lastMsg}`);
+      for (const m of msgs) { lastMsg = Math.max(lastMsg, m.id); if (msgs.length < 60) arc(m.sender, m.receiver, m.kind); }
+      if (refresh) refreshState();
     }
   } catch (e) { }
-  setTimeout(poll, 1200);
+  setTimeout(poll, 1000);
 }
 
-async function refresh() {
-  try {
-    const s = await (await fetch("/api/state")).json();
-    const changed = JSON.stringify(s.agents.map(a => [a.skill, a.status, a.registered])) !== JSON.stringify(state.agents.map(a => [a.skill, a.status, a.registered]));
-    state = s;
-    if (changed) drawGraph();
-    const online = s.agents.filter(a => a.status === "online").length, reg = s.agents.filter(a => a.registered).length;
-    $("#agentCount").textContent = `${s.agents.length} agents · ${reg} on Agentverse · ${s.agents.filter(a => a.generated).length} built by Genesis`;
-    const caps = s.capabilities, tr = s.treasury || {};
-    $("#pills").innerHTML = [
-      `<span class="pill"><span class="dot on"></span><b>${online}</b> online</span>`,
-      `<span class="pill">Treasury <b class="mono">${tr.balance_fet >= 0 ? (+tr.balance_fet).toFixed(2) : "?"} FET</b> ${esc(s.network)}</span>`,
-      ...Object.entries(caps).map(([k, v]) => `<span class="pill"><span class="dot ${v ? "on" : "off"}"></span>${k.replace("_", " ")}</span>`)
-    ].join("");
-    $("#jobs").innerHTML = s.jobs.length ? s.jobs.map(j => `<div class="job ${j.job_id === selectedJob ? "sel" : ""}" onclick="selectJob('${j.job_id}')">
-        <div class="o">${esc(j.outcome || j.job_id)}</div>
-        <div class="m"><span class="st ${j.status}">${esc(j.status.replace(/_/g, " "))}</span><span class="mono">${j.job_id}</span><span>cap ${j.budget_fet || 0} FET</span></div></div>`).join("")
-      : `<div class="empty">No jobs yet.</div>`;
-    const pays = selectedJob ? (await (await fetch(`/api/job/${selectedJob}`)).json()).payments || [] : s.payments;
-    const settled = pays.filter(p => p.state === "settled").reduce((a, p) => a + p.amount, 0);
-    $("#spend").textContent = `${settled.toFixed(2)} FET settled${selectedJob ? " in job" : ""}`;
-    $("#pays").innerHTML = pays.length ? `<tr><th>Payee</th><th>FET</th><th>State</th><th>Rail</th><th>Proof</th></tr>` + pays.map(p => `<tr>
-        <td>${esc(p.payee)}</td><td class="mono">${p.amount}</td><td>${esc(p.state)}</td>
-        <td>${p.rail === "ledger_sim" ? '<span class="sim">simulated</span>' : esc(p.rail)}</td>
-        <td class="mono">${p.explorer ? `<a target="_blank" href="${p.explorer}">${p.tx_ref.slice(0, 12)}…</a>` : esc((p.tx_ref || "").slice(0, 14))} ${p.verified ? '<span class="ver">✓</span>' : ""}</td></tr>`).join("") : "";
-  } catch (e) { }
-  setTimeout(refresh, 3000);
+function inspectAgent(skill) {
+  const a = state.agents.find(x => x.skill === skill); if (!a) return;
+  const r = a.reputation || {}, e = a.earnings || {};
+  $("#dtitle").innerHTML = `AGENT <span>${esc(kindOf(a))}</span>`;
+  $("#detail").innerHTML = `<div class="n">${esc(a.name)}</div><div style="color:var(--mute)">${esc(a.tagline)}</div><div class="addr mono">${esc(a.address)}</div>
+    <div class="kv"><div>Status</div><div>${esc(a.status)} · ${a.registered ? '<span class="good">Agentverse confirmed</span>' : "local (not published)"}</div>
+    <div>Base price</div><div>${a.price} FET</div><div>Reliability</div><div>${(+r.score || .5).toFixed(2)} <span style="color:var(--mute)">(${r.ok || 0} verified / ${r.bad || 0} failed)</span></div>
+    <div>Avg latency</div><div>${(+r.latency || 0).toFixed(1)} s</div><div>Earned</div><div>on chain ${(e.onchain || 0).toFixed(2)} · <span class="money">test ${(e.test || 0).toFixed(2)} · sim ${(e.simulated || 0).toFixed(2)}</span></div>
+    ${a.archetype ? `<div>Archetype</div><div>${esc(a.archetype)}</div>` : ""}</div>
+    <div style="margin-top:10px">${(a.tags || []).map(t => `<span class="chip">${esc(t)}</span>`).join("")}</div>
+    ${a.criteria?.length ? `<div style="margin-top:12px;color:var(--mute);font-size:11px;letter-spacing:.1em">EVIDENCE IT MUST DELIVER</div>${a.criteria.map(c => `<div>· ${esc(c)}</div>`).join("")}` : ""}
+    ${a.versions?.length ? `<div style="margin-top:12px;color:var(--mute);font-size:11px;letter-spacing:.1em">LINEAGE</div>${a.versions.map(v => `<div class="vrow"><span class="st ${v.status === "active" ? "verified" : v.status === "retired" ? "draft" : "rejected"}">${v.status}</span><span class="mono">v${v.version}</span><span>${esc(v.score?.hidden || "")}</span><span style="color:var(--mute)">${esc(v.score?.strategy || "")}</span></div>`).join("")}` : ""}
+    ${a.real?.length ? `<div style="margin-top:10px" class="good">Real: ${a.real.map(esc).join("; ")}</div>` : ""}${a.sandbox?.length ? `<div class="money">Sandbox: ${a.sandbox.map(esc).join("; ")}</div>` : ""}`;
 }
-function selectJob(id) { selectedJob = selectedJob === id ? null : id; refresh(); }
-window.addEventListener("resize", drawGraph);
-refresh(); poll();
+
+let selJob = null, replayData = null;
+async function inspectJob(id) {
+  selJob = id; const j = await api(`/api/job/${id}`); $("#play").disabled = false;
+  document.querySelectorAll(".job").forEach(el => el.classList.toggle("sel", el.dataset.j === id));
+  $("#dtitle").innerHTML = `JOB <span class="mono">${esc(id)}</span>`;
+  const depth = {}; const byId = Object.fromEntries(j.tasks.map(t => [t.step_id, t]));
+  const d = t => depth[t.step_id] ?? (depth[t.step_id] = t.depends_on.length ? 1 + Math.max(...t.depends_on.map(x => byId[x] ? d(byId[x]) : 0)) : 0);
+  j.tasks.forEach(d); const cols = Math.max(0, ...Object.values(depth)) + 1, per = {};
+  const W = 348, colW = W / cols, pos = {};
+  j.tasks.forEach(t => { const c = depth[t.step_id]; per[c] = (per[c] || 0) + 1; pos[t.step_id] = { x: c * colW + 6, y: (per[c] - 1) * 64 + 6 }; });
+  const H = Math.max(...Object.values(per)) * 64 + 10;
+  const flag = (on, s) => `<span class="cl ${on === "s" ? "s" : on ? "y" : ""}">${s}</span>`;
+  const svgEdges = j.tasks.flatMap(t => t.depends_on.filter(x => pos[x]).map(x => `<path d="M${pos[x].x + colW - 14},${pos[x].y + 26} C${pos[x].x + colW},${pos[x].y + 26} ${pos[t.step_id].x - 8},${pos[t.step_id].y + 26} ${pos[t.step_id].x},${pos[t.step_id].y + 26}" stroke="#2d3454" fill="none"/>`)).join("");
+  const boxes = j.tasks.map(t => { const c = t.claims || {}; const p = String(c.payment || "");
+    return `<foreignObject x="${pos[t.step_id].x}" y="${pos[t.step_id].y}" width="${colW - 16}" height="56"><div xmlns="http://www.w3.org/1999/xhtml" style="background:#0d1020;border:1px solid #232a44;border-radius:9px;padding:6px 8px;font-size:10.5px;height:52px;overflow:hidden">
+      <div style="display:flex;gap:6px;align-items:center"><b>${esc(t.agent || t.skill)}</b><span class="st ${t.status}" style="margin-left:auto">${esc(t.status.replace(/_/g, " "))}</span></div>
+      <div class="claims" style="margin-top:6px">${flag(c.executed, "E")}${flag(c.provider_confirmed, "P")}${flag(c.outcome_verified, "O")}${flag(p.startsWith("settled") ? (p === "settled_onchain" ? true : "s") : false, "$")}${t.recovery ? `<span style="color:var(--amber);margin-left:6px">↻ ${esc(t.recovery.kind)}</span>` : ""}${t.market ? `<span style="color:var(--cyan);margin-left:6px">bid</span>` : ""}</div></div></foreignObject>`; }).join("");
+  const label = s => ({ settled_onchain: '<span class="good">on chain</span>', settled_test: '<span class="money">Stripe test</span>', settled_simulated: '<span class="money">simulated</span>' }[s] || esc(s));
+  $("#detail").innerHTML = `<div class="n" style="font-size:14px">${esc(j.outcome)}</div><div style="margin:6px 0 10px"><span class="st ${j.status}">${esc(j.status.replace(/_/g, " "))}</span> <span style="color:var(--mute)">cap ${j.budget} FET · committed ${j.spend.committed || 0}</span></div>
+    <div style="color:var(--mute);font-size:10.5px;letter-spacing:.12em">TASK GRAPH · E executed · P provider confirmed · O outcome verified · $ paid</div>
+    <svg id="dag" viewBox="0 0 ${W} ${H}" height="${H}">${svgEdges}${boxes}</svg>
+    <div style="color:var(--mute);font-size:10.5px;letter-spacing:.12em;margin-top:10px">MONEY</div>
+    ${j.payments.map(p => `<div class="vrow"><span>${esc(p.payee)}</span><span class="mono">${p.amount}</span><span>${label(p.state)}</span><span style="margin-left:auto" class="mono">${p.explorer ? `<a style="color:var(--cyan)" target="_blank" href="${p.explorer}">${esc(p.tx_ref.slice(0, 10))}…</a>` : esc((p.tx_ref || "").slice(0, 12))}</span></div>`).join("") || "<div style='color:var(--mute)'>none</div>"}`;
+}
+
+// ------------------------------------------------------------------ replay
+let playing = false, rafId = 0;
+$("#play").onclick = async () => {
+  if (!selJob) return;
+  replayData = await api(`/api/replay/${selJob}`); mode = "replay"; $("#live").textContent = "○ Live"; $("#scrub").disabled = false;
+  const items = [...replayData.events.map(e => ({ t: e.at, e })), ...replayData.messages.map(m => ({ t: m.at, m }))].sort((a, b) => a.t - b.t);
+  if (!items.length) return;
+  const t0 = items[0].t, t1 = items[items.length - 1].t, span = Math.max(1, t1 - t0), dur = Math.min(40000, Math.max(8000, span * 400));
+  $("#feed").innerHTML = ""; let i = 0; const start = performance.now(); playing = true;
+  const step = () => { const p = Math.min(1, (performance.now() - start) / dur), tc = t0 + p * span;
+    while (i < items.length && items[i].t <= tc) { const it = items[i++]; if (it.e) feedRow(it.e); else arc(it.m.sender, it.m.receiver, it.m.kind); }
+    $("#scrub").value = Math.round(p * 1000); $("#tlabel").textContent = `replay ${selJob} · +${(tc - t0).toFixed(1)}s of ${span.toFixed(1)}s`;
+    if (p < 1 && playing) rafId = requestAnimationFrame(step); };
+  step();
+};
+$("#scrub").oninput = e => { if (!replayData) return; playing = false; cancelAnimationFrame(rafId);
+  const evs = replayData.events, t0 = evs[0]?.at || 0, t1 = evs[evs.length - 1]?.at || 1, tc = t0 + (t1 - t0) * e.target.value / 1000;
+  $("#feed").innerHTML = ""; evs.filter(x => x.at <= tc).forEach(x => feedRow(x)); $("#tlabel").textContent = `scrub ${selJob} · +${(tc - t0).toFixed(1)}s`; };
+$("#live").onclick = () => { mode = "live"; playing = false; cancelAnimationFrame(rafId); $("#live").textContent = "● Live"; $("#scrub").value = 1000; $("#scrub").disabled = true; $("#tlabel").textContent = "live"; $("#feed").innerHTML = ""; lastEv = Math.max(0, lastEv - 60); };
+
+async function boot() { try { await refreshState(); poll(); setInterval(() => mode === "live" && refreshState(), 5000); } catch (e) { } }
+boot();
 </script>
 </body>
 </html>

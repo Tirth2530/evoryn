@@ -35,6 +35,30 @@ CREATE TABLE IF NOT EXISTS agents (
 );
 CREATE TABLE IF NOT EXISTS sessions (user TEXT PRIMARY KEY, state TEXT, updated REAL);
 CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT);
+CREATE TABLE IF NOT EXISTS tasks (
+  task_key TEXT PRIMARY KEY, job_id TEXT, user TEXT, step_id TEXT, skill TEXT, status TEXT, attempts INTEGER DEFAULT 0,
+  idem TEXT, step TEXT, result TEXT, claims TEXT, started REAL, finished REAL, updated REAL
+);
+CREATE TABLE IF NOT EXISTS reputation (
+  skill TEXT PRIMARY KEY, ok INTEGER DEFAULT 0, bad INTEGER DEFAULT 0, latency REAL DEFAULT 0, jobs INTEGER DEFAULT 0, updated REAL
+);
+CREATE TABLE IF NOT EXISTS facts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, user TEXT, fact TEXT, source TEXT, created REAL
+);
+CREATE TABLE IF NOT EXISTS commitments (
+  commitment_id TEXT PRIMARY KEY, user TEXT, status TEXT, next_at REAL, body TEXT, created REAL
+);
+CREATE TABLE IF NOT EXISTS standing (
+  user TEXT, target TEXT, scope TEXT, created REAL, PRIMARY KEY (user, target)
+);
+CREATE TABLE IF NOT EXISTS limits (user TEXT PRIMARY KEY, monthly_cap REAL, updated REAL);
+CREATE TABLE IF NOT EXISTS versions (
+  skill TEXT, version INTEGER, archetype TEXT, status TEXT, score TEXT, code_sha TEXT, parent INTEGER, created REAL,
+  PRIMARY KEY (skill, version)
+);
+CREATE TABLE IF NOT EXISTS messages (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, job_id TEXT, sender TEXT, receiver TEXT, kind TEXT, detail TEXT, at REAL
+);
 """
 
 
@@ -146,8 +170,221 @@ def payments(job_id: str | None = None) -> list[dict]:
 
 
 def job_spend(job_id: str) -> dict[str, float]:
+    """Per state totals. 'settled_onchain' is the only figure that may be called settled FET."""
     rows = _q("SELECT state, SUM(amount) s FROM payments WHERE job_id=? GROUP BY state", (job_id,))
-    return {r["state"]: float(r["s"] or 0) for r in rows}
+    out = {r["state"]: round(float(r["s"] or 0), 6) for r in rows}
+    out["committed"] = round(sum(out.get(k, 0) for k in COMMITTED_STATES), 6)
+    return out
+
+
+COMMITTED_STATES = ("reserved", "settled_onchain", "settled_test", "settled_simulated", "payment_pending")
+
+
+def reserve_atomic(job_id: str, hold_id: str, payer: str, payee: str, amount: float, cap: float,
+                   user: str | None = None, monthly_cap: float | None = None) -> tuple[bool, str]:
+    """Check the cap and insert the hold in ONE immediate transaction, so concurrent hires (threads or
+    processes) can never push committed spend above the cap."""
+    with _lock:
+        c = conn()
+        c.execute("BEGIN IMMEDIATE")
+        try:
+            if c.execute("SELECT 1 FROM payments WHERE task_id=?", (hold_id,)).fetchone():
+                c.execute("COMMIT")
+                return True, "already reserved"
+            q = ",".join("?" * len(COMMITTED_STATES))
+            committed = c.execute(f"SELECT COALESCE(SUM(amount),0) FROM payments WHERE job_id=? AND state IN ({q})",
+                                  (job_id, *COMMITTED_STATES)).fetchone()[0]
+            if committed + amount > cap + 1e-9:
+                c.execute("ROLLBACK")
+                return False, f"job cap {cap:g} FET ({committed:g} committed, {amount:g} asked)"
+            if user and monthly_cap is not None:
+                month_start = time.time() - 30 * 86400
+                used = c.execute(
+                    f"SELECT COALESCE(SUM(p.amount),0) FROM payments p JOIN jobs j ON p.job_id=j.job_id "
+                    f"WHERE j.user=? AND p.state IN ({q}) AND p.at>?", (user, *COMMITTED_STATES, month_start)).fetchone()[0]
+                if used + amount > monthly_cap + 1e-9:
+                    c.execute("ROLLBACK")
+                    return False, f"your monthly limit {monthly_cap:g} FET ({used:g} used, {amount:g} asked)"
+            c.execute("INSERT INTO payments(payment_id,job_id,task_id,payer,payee,amount,rail,state,tx_ref,verified,note,at) "
+                      "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                      (new_id("pay"), job_id, hold_id, payer, payee, amount, "pending", "reserved", "", 0, "", time.time()))
+            c.execute("COMMIT")
+            return True, "reserved"
+        except Exception:
+            c.execute("ROLLBACK")
+            raise
+
+
+def transition_payment(hold_id: str, from_states: tuple[str, ...], to_state: str, **fields) -> bool:
+    """Compare and set on the payment state machine. Returns False if the hold was not in from_states
+    (e.g. a duplicate settle), which makes settlement idempotent across retries and processes."""
+    with _lock:
+        c = conn()
+        c.execute("BEGIN IMMEDIATE")
+        try:
+            row = c.execute("SELECT state FROM payments WHERE task_id=?", (hold_id,)).fetchone()
+            if not row or row["state"] not in from_states:
+                c.execute("ROLLBACK")
+                return False
+            sets = ["state=?", "at=?"] + [f"{k}=?" for k in fields]
+            vals = [to_state, time.time()] + [int(v) if isinstance(v, bool) else v for v in fields.values()]
+            c.execute(f"UPDATE payments SET {', '.join(sets)} WHERE task_id=?", (*vals, hold_id))
+            c.execute("COMMIT")
+            return True
+        except Exception:
+            c.execute("ROLLBACK")
+            raise
+
+
+# --------------------------------------------------------------------------- durable tasks
+
+
+def task_key(job_id: str, step_id: str) -> str:
+    return f"{job_id}:{step_id}"
+
+
+def upsert_task(job_id: str, user: str, step: dict, idem: str) -> None:
+    _x("INSERT OR IGNORE INTO tasks(task_key,job_id,user,step_id,skill,status,attempts,idem,step,result,claims,updated) "
+       "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+       (task_key(job_id, step["step_id"]), job_id, user, step["step_id"], step.get("skill") or step.get("capability") or "",
+        "pending", 0, idem, dumps(step), "{}", "{}", time.time()))
+
+
+def update_task(job_id: str, step_id: str, **fields) -> None:
+    sets, vals = [], []
+    for k, v in fields.items():
+        sets.append(f"{k}=?")
+        vals.append(dumps(v) if isinstance(v, (dict, list)) else v)
+    sets.append("updated=?")
+    vals.append(time.time())
+    _x(f"UPDATE tasks SET {', '.join(sets)} WHERE task_key=?", (*vals, task_key(job_id, step_id)))
+
+
+def tasks(job_id: str) -> list[dict]:
+    out = []
+    for r in _q("SELECT * FROM tasks WHERE job_id=? ORDER BY rowid", (job_id,)):
+        d = dict(r)
+        for k in ("step", "result", "claims"):
+            d[k] = json.loads(d[k] or "{}")
+        out.append(d)
+    return out
+
+
+def jobs_with_status(statuses: tuple[str, ...]) -> list[dict]:
+    q = ",".join("?" * len(statuses))
+    return [get_job(r["job_id"]) for r in _q(f"SELECT job_id FROM jobs WHERE status IN ({q})", statuses)]
+
+
+# --------------------------------------------------------------------------- reputation (outcome based only)
+
+
+def record_outcome(skill: str, outcome_ok: bool, latency_s: float) -> None:
+    _x("INSERT INTO reputation(skill,ok,bad,latency,jobs,updated) VALUES (?,?,?,?,1,?) ON CONFLICT(skill) DO UPDATE SET "
+       "ok=ok+excluded.ok, bad=bad+excluded.bad, latency=(latency*jobs+excluded.latency)/(jobs+1), jobs=jobs+1, updated=excluded.updated",
+       (skill, int(outcome_ok), int(not outcome_ok), latency_s, time.time()))
+
+
+def reputation(skill: str) -> dict:
+    rows = _q("SELECT * FROM reputation WHERE skill=?", (skill,))
+    ok, bad, lat = (rows[0]["ok"], rows[0]["bad"], rows[0]["latency"]) if rows else (0, 0, 0.0)
+    return {"ok": ok, "bad": bad, "latency": lat, "score": (ok + 1) / (ok + bad + 2)}  # Beta(1,1) smoothed
+
+
+def reputations() -> dict[str, dict]:
+    return {r["skill"]: {"ok": r["ok"], "bad": r["bad"], "latency": r["latency"], "score": (r["ok"] + 1) / (r["ok"] + r["bad"] + 2)}
+            for r in _q("SELECT * FROM reputation")}
+
+
+# --------------------------------------------------------------------------- personal context (per user)
+
+
+def add_fact(user: str, fact: str, source: str = "user_stated") -> int:
+    with _lock:
+        cur = conn().execute("INSERT INTO facts(user,fact,source,created) VALUES (?,?,?,?)", (user, fact, source, time.time()))
+        return cur.lastrowid
+
+
+def facts(user: str) -> list[dict]:
+    return [dict(r) for r in _q("SELECT id,fact,source,created FROM facts WHERE user=? ORDER BY id", (user,))]
+
+
+def forget_facts(user: str, needle: str) -> int:
+    with _lock:
+        if needle.strip() in {"", "*", "everything", "all"}:
+            cur = conn().execute("DELETE FROM facts WHERE user=?", (user,))
+        else:
+            cur = conn().execute("DELETE FROM facts WHERE user=? AND lower(fact) LIKE ?", (user, f"%{needle.lower()}%"))
+        return cur.rowcount
+
+
+def save_commitment(cmt: dict) -> None:
+    _x("INSERT INTO commitments(commitment_id,user,status,next_at,body,created) VALUES (?,?,?,?,?,?) ON CONFLICT(commitment_id) "
+       "DO UPDATE SET status=excluded.status, next_at=excluded.next_at, body=excluded.body",
+       (cmt["commitment_id"], cmt["user"], cmt["status"], cmt.get("next_at"), dumps(cmt), time.time()))
+
+
+def commitments(user: str | None = None, due_before: float | None = None) -> list[dict]:
+    if due_before is not None:
+        rows = _q("SELECT body FROM commitments WHERE status='active' AND next_at IS NOT NULL AND next_at<=?", (due_before,))
+    elif user:
+        rows = _q("SELECT body FROM commitments WHERE user=? AND status='active'", (user,))
+    else:
+        rows = _q("SELECT body FROM commitments WHERE status='active'")
+    return [json.loads(r["body"]) for r in rows]
+
+
+def add_standing(user: str, target: str, scope: str = "contact") -> None:
+    _x("INSERT OR REPLACE INTO standing(user,target,scope,created) VALUES (?,?,?,?)", (user, target.lower().strip(), scope, time.time()))
+
+
+def standing(user: str) -> list[str]:
+    return [r["target"] for r in _q("SELECT target FROM standing WHERE user=?", (user,))]
+
+
+def set_monthly_cap(user: str, cap: float) -> None:
+    _x("INSERT OR REPLACE INTO limits(user,monthly_cap,updated) VALUES (?,?,?)", (user, cap, time.time()))
+
+
+def monthly_cap(user: str) -> float | None:
+    rows = _q("SELECT monthly_cap FROM limits WHERE user=?", (user,))
+    return float(rows[0]["monthly_cap"]) if rows else None
+
+
+# --------------------------------------------------------------------------- agent versions (Genesis lineage)
+
+
+def add_version(skill: str, version: int, archetype: str, status: str, score: dict, code_sha: str, parent: int | None) -> None:
+    _x("INSERT OR REPLACE INTO versions(skill,version,archetype,status,score,code_sha,parent,created) VALUES (?,?,?,?,?,?,?,?)",
+       (skill, version, archetype, status, dumps(score), code_sha, parent, time.time()))
+
+
+def set_version_status(skill: str, version: int, status: str) -> None:
+    _x("UPDATE versions SET status=? WHERE skill=? AND version=?", (status, skill, version))
+
+
+def versions(skill: str | None = None) -> list[dict]:
+    rows = _q("SELECT * FROM versions WHERE skill=? ORDER BY version", (skill,)) if skill else _q("SELECT * FROM versions ORDER BY created")
+    return [{**dict(r), "score": json.loads(r["score"] or "{}")} for r in rows]
+
+
+def active_version(skill: str) -> dict | None:
+    for v in reversed(versions(skill)):
+        if v["status"] == "active":
+            return v
+    return None
+
+
+# --------------------------------------------------------------------------- observed messages (for the 3D view)
+
+
+def log_message(job_id: str, sender: str, receiver: str, kind: str, detail: dict | None = None) -> None:
+    _x("INSERT INTO messages(job_id,sender,receiver,kind,detail,at) VALUES (?,?,?,?,?,?)",
+       (job_id, sender, receiver, kind, dumps(detail or {}), time.time()))
+
+
+def messages_since(after_id: int = 0, limit: int = 500) -> list[dict]:
+    return [{**dict(r), "detail": json.loads(r["detail"] or "{}")}
+            for r in _q("SELECT * FROM messages WHERE id>? ORDER BY id LIMIT ?", (after_id, limit))]
 
 
 # --------------------------------------------------------------------------- agents

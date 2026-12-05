@@ -5,119 +5,98 @@
 
 **The personal AI you hire for outcomes, not answers.**
 
-You tell EVORYN what needs to happen, inside ASI:One. It writes an outcome contract with a budget cap, asks for your yes, then hires a crew of specialist agents, pays them only after an independent Verifier checks their proof, builds a brand new agent when nobody can do a step, and hands back a receipt that separates **verified**, **waiting on others** and **blocked**.
-
-> "My phone was stolen and I fly tomorrow. Lock down my accounts, find my flight, tell my carrier, file the insurance claim, and find me a replacement under $500 in San Jose."
-
-One message. 21 agents on Agentverse. Real calls, real emails, real on chain payments, a new agent born mid job, and nothing claimed that wasn't proven.
-
----
+You tell EVORYN what needs to happen, inside ASI:One. It writes an outcome contract with machine checkable acceptance criteria and a budget cap, asks for your yes, then runs a market where specialist agents bid for the work. It pays them through the AgentPaymentProtocol only when their outcome is verified, builds or evolves agents with Genesis when nobody can do a step, remembers what you allow it to, and keeps ongoing commitments. The receipt keeps four claims apart: **executed**, **confirmed by the provider**, **outcome verified**, **paid**. A sent email is not a resolved claim.
 
 ## Why someone would hire it
 
-Real life problems don't come one task at a time. A stolen phone means security, travel, a carrier, an insurer, money and a store, all at once, with a deadline. Today you do that coordination yourself across six apps and three phone queues. A chatbot gives you a checklist. EVORYN does the work, and shows you exactly what got done, who did it, what it cost and what is still waiting.
+Real problems don't arrive one task at a time. A stolen phone means security, travel, a carrier, an insurer, money and a store, all at once, with a deadline. A chatbot gives you a checklist. EVORYN does the work, shows you who did what, what was independently confirmed, what is still waiting on someone else, and what it cost. It never calls something done that it couldn't verify.
 
-* **Outcome contract instead of a prompt:** what "done" means, the budget cap, every outside action listed for your approval, and what is *not* promised.
-* **A real labor market:** specialists are independent agents with their own addresses and prices. They hire each other (Shield hires Lexicon, Broker hires Price Scout and Caller).
-* **Paid only for verified work:** the Treasurer reserves funds under a hard cap and settles on the Fetch.ai testnet after the Verifier passes the evidence. Simulated money is never shown as verified.
-* **Genesis:** when no agent can do a step, EVORYN designs a new one, tests it against hidden cases it never saw, launches it with its own identity and registers it on Agentverse. Next time, it reuses it.
-* **Honest by construction:** permissions are enforced in code, not prompts. Unapproved destinations are blocked. Documents are data, so injected instructions are flagged and ignored.
+## What's inside
 
-## How it works
+| Layer | What it does |
+|---|---|
+| **EVORYN core** | ASI:One front door. Contracts, consent cards, durable job graph, recovery, receipts, memory, commitments |
+| **15 specialists** | Sentinel, Breachwatch, Voyager, Chronos, Courier, Caller, Lexicon, Scholar, Shield, Market, Price Scout, Locus, Broker, Advocate, Ledgerly. Each has real tools, market tags, a price policy and evidence requirements checked on every task |
+| **Treasurer** | Atomic budget reserves (job cap + user's monthly limit). The only **buyer** in AgentPaymentProtocol |
+| **Verifier** | Re-checks every piece of evidence against its source. Each item ends confirmed / unconfirmed / failed / simulated. Fails closed |
+| **Outcome Judge** | Deterministic evaluation of acceptance criteria (evidence counts, fields, numbers, lists, text) |
+| **Watchdog** | Health pings, retry policy, failover |
+| **Guardian** | Contract review. Only destinations the user typed (or pre approved) can be contacted. Flags prompt injection |
+| **Genesis** | Agent foundry: transform, verifier, optimizer (code, tournaments, hidden tests, real isolation), composite (new specialist made of existing agents), monitor (watches an agent's output) |
+| **Mission Control** | Optional 3D view of the live agent economy, task graphs with claims, lineage, timeline replay. Local only, token protected |
+
+## How a job runs
 
 ```mermaid
 flowchart LR
-  U[You in ASI:One] -->|Chat Protocol + cards| E[EVORYN]
-  E -->|contract review| G[Guardian]
-  E -->|reserve / settle| T[Treasurer]
-  E -->|hire| S[15 specialists]
-  S -->|subcontract| S
-  S -->|proof| V[Verifier]
-  V -->|pass| T
-  T -->|FET testnet tx| S
-  E -->|capability gap| N[Genesis]
-  N -->|test, launch, register| X[New agent]
-  E -->|hire| X
-  W[Watchdog] -.->|health, retry, failover| S
-  E -->|receipt + proof cards| U
+  U[You in ASI:One] -->|chat + cards| E[EVORYN]
+  E -->|review| G[Guardian]
+  E -->|CallForProposals| M{{Market}}
+  M -->|bids| E
+  E -->|reserve atomically| T[Treasurer]
+  E -->|TaskRequest| S[Specialist]
+  S -->|subcontract| S2[Other specialists]
+  S -->|evidence| V[Verifier]
+  V --> J[Outcome Judge]
+  J -->|verified| P[Payment Protocol: RequestPayment / CommitPayment / CompletePayment]
+  J -->|not verified| R[release + recovery: re-bid without that agent, or Genesis evolves it]
+  E -->|gap| N[Genesis] -->|launch| X[New agent] --> E
 ```
 
-Inside ASI:One the user sees: a **form card** for missing details, a **review card** for the outcome contract, live progress messages, a **custom receipt card** (verified / waiting / blocked / money) and a **carousel** of the crew with a "Show proof" button per agent. Optional: set `EVORYN_USER_FEE_FET` and EVORYN requests payment through the official **AgentPaymentProtocol** before starting.
+1. **Contract:** the planner proposes steps (a named specialist, or a market capability) with criteria; Guardian strips any destination the user didn't give; you approve a review card.
+2. **Durable execution:** every step is a row in `tasks`. Steps run in parallel by dependency; side effects go through `external_once` (intent → provider call → reference), with deterministic email Message-IDs so a resumed job reconciles instead of resending. Kill the process mid job and it resumes on boot without repeating anything.
+3. **Market:** agents tagged for a capability answer a `CallForProposals` with load based prices. Score = reliability² / price with a latency penalty; reliability is a Beta smoothed rate of judged outcomes only.
+4. **Money follows outcomes:** reserve under the cap → work → Verifier → Outcome Judge → pay through the Payment Protocol, or release. Rails, in order: **FET testnet** (treasury funded, chain readback by both Treasurer and seller), **Stripe TEST mode** (`sk_test_` only, idempotency key = hold id, PaymentIntent readback), **labeled simulation**. Totals are never mixed.
+5. **Recovery that changes something:** a rejected or unverified step is re-bid without the failing agent; a Genesis code agent that got it wrong is evolved against the failing case and replaced only if strictly better on the expanded hidden suite.
 
-## The workforce
+## Genesis
 
-| Agent | Job | Real | Sandbox (labeled) |
-|---|---|---|---|
-| **EVORYN** | Front door, contracts, orchestration, receipts | | |
-| Sentinel | Lock down accounts after device loss | breach lookup | device session authority |
-| Breachwatch | Which accounts leaked | XposedOrNot, Pwned Passwords (k-anonymity) | |
-| Voyager | Keep the trip alive | inbox search (IMAP), airline policy research | |
-| Chronos | Calendar events and reminders | ICS invites by email | |
-| Courier | Approved emails and texts | SMTP + Sent folder readback, Twilio SMS | |
-| Caller | Phone calls you hate making | Twilio Voice, recording, Whisper transcript | |
-| Lexicon | Read documents with proof | quote checked extraction, injection screening | |
-| Scholar | Live research with sources | OpenAI web search with citations | |
-| Shield | Insurance advocate | policy reading, claim email | insurer portal |
-| Market | Best replacement available today | live offers with sources | checkout |
-| Price Scout | Is this quote fair | live price bands, math in code | |
-| Locus | Real local businesses | OpenStreetMap (Nominatim + Overpass) | |
-| Broker | Negotiate prices and bills | via Caller / Courier | |
-| Advocate | Cited demand letters | law research + approved sending | |
-| Ledgerly | Overcharges in bills | totals recomputed in code | |
-| Treasurer | Budget, escrow, settlement | FET testnet transfers verified on chain | simulated ledger fallback |
-| Verifier | Independent proof checks | provider readback (IMAP, Twilio, chain, HTTP) | |
-| Watchdog | Health, retries, failover | | |
-| Guardian | Policy gate on every contract | | |
-| Genesis | Builds new agents | sandboxed codegen, hidden tests, Agentverse registration | |
+* Designer picks the archetype from the gap and the existing workforce (prefers composing existing agents over new code).
+* Code archetypes: an independent Examiner writes hidden tests (the Builder never sees them); up to 3 candidates with different strategies compete; the winner must pass every visible test and ≥80% hidden. Losers are kept as rejected lineage.
+* Isolation: Docker (`--network none --read-only`, no caps, nobody user) → Linux namespaces (`unshare -r -n -p`) → macOS `sandbox-exec`. Code never runs on weak isolation unless `EVORYN_ALLOW_WEAK_SANDBOX=1`. Plus an AST gate and rlimits.
+* Every Genesis agent keeps one identity across versions; the active handler is swapped on promotion. `versions` stores the lineage.
 
-Agent addresses depend on your `EVORYN_SEED_PREFIX`. Generate the table with `python agents_table.py` and paste it into [AGENTS.md](AGENTS.md).
+## Personal assistant
+
+* "remember …" saves a fact (only on explicit request), "forget …" deletes, "what do you know about me" lists. Per user, never visible to other users.
+* "always allow emailing mom@example.com" → standing approval after a confirm card (still listed on every contract).
+* "limit my spending to 20 FET per month" → enforced inside the Treasurer's atomic reserve.
+* "remind me / watch / when …" → a commitment (time or monitor). When it fires, EVORYN drafts a contract and **asks**. It never acts on its own.
 
 ## Run it
 
 ```bash
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-cp .env.example .env      # add AGENTVERSE_API_KEY, OPENAI_API_KEY, Twilio, Gmail app password
-python tests/live_smoke.py   # checks every real integration with your keys
-python run.py                # starts all agents, registers them on Agentverse, Mission Control on :8787
+cp .env.example .env          # OPENAI_API_KEY, Twilio, Gmail app password, optional STRIPE_SECRET_KEY=sk_test_...
+python tests/live_smoke.py    # checks each real integration with your keys (read only)
+python run.py                 # all agents + Mission Control at http://127.0.0.1:8787/?token=...
 ```
 
-Every agent registers itself on Agentverse as a mailbox agent with its README and the Chat Protocol, so each one is discoverable and directly hireable in ASI:One. Find **EVORYN** in ASI:One and start talking.
+Publishing to Agentverse is **off** until you set `EVORYN_PUBLISH=true` with `AGENTVERSE_API_KEY`. Then every agent registers itself as a mailbox agent with its README, badges and protocols. A registration only counts as confirmed when the Agentverse API says so.
 
-**Payments:** the Treasurer asks the Dorado faucet for testnet FET at startup. With a funded wallet every settlement is a real transfer that the Verifier reads back from the chain (explorer links in the receipt and dashboard). Without funds it falls back to a simulated ledger that is always labeled and never counted as verified.
-
-**Mission Control** (`http://localhost:8787`) is an optional, read only live view: the agent constellation with animated hires and payments, the event ledger, jobs and the money trail. The product itself lives entirely in ASI:One.
-
-## Tests
+## Tests and demo missions
 
 ```bash
-python tests/test_adversarial.py   # 30 checks: sandbox escapes, injection, consent, budget cap, double pay, card schemas
-python tests/e2e_offline.py        # whole company + simulated ASI:One user, providers faked, Genesis included
+python tests/test_v2.py           # 42 acceptance checks: runtime, verification, market, payments, Genesis, memory, dashboard
+python tests/test_adversarial.py  # 30 checks: sandbox escapes, injection, consent, budget, card schemas
+python demos/missions.py          # Missions A, B, C + assistant, end to end with a simulated ASI:One user
 ```
 
-The offline end to end run plays a stolen phone job through form card, contract card, approval, five parallel hires, a capability gap, Genesis building and launching a parser that passes 6/6 hidden tests, an unapproved email being blocked, budget enforcement, settlement and the receipt cards.
+Missions run the real agents, messages, market, Treasurer, Payment Protocol, Verifier, Outcome Judge, Genesis sandbox and durable runtime; only the LLM and outside providers are deterministic fakes.
 
-## Safety model
+* **A. Cross agent execution:** a market with several bidders, Broker subcontracting Price Scout and Courier, the approved email sent exactly once, RequestPayment/CommitPayment exchanged, the budget held, and the negotiation left *awaiting the shop* rather than "done".
+* **B. Unknown capability:** the general parser can't read a new policy format, so Genesis picks the transform archetype, runs a tournament (candidate scores 0/6 vs 6/6 hidden), launches the winner under namespace isolation, and EVORYN hires it. The next job reuses it instead of rebuilding.
+* **C. Adversarial:** a specialist fabricates its sources. The Verifier marks them failed, the agent isn't paid, its reputation drops, and the market re-bids without it. Then the Genesis agent meets a new layout and fails the Outcome Judge. Genesis evolves v2 against the failing case, and v2 is promoted only because it beats v1 on the expanded suite (same identity), so the rerun verifies.
+* **Assistant:** consent based memory, isolation between users, and a commitment that asks for consent when it fires.
 
-* **Consent in code:** Courier, Caller and Chronos only contact destinations stored as approved for that job. Guardian only allows destinations the user typed themselves; anything the planner or a document invented is dropped and shown to the user. Saying "stop" revokes consent mid job.
-* **Money:** hard per job cap enforced by the Treasurer (`settled + reserved + new <= cap`), idempotent settlement, negative amounts rejected, chain readback before anything is called verified.
-* **Genesis:** generated code is deterministic Python with a small import allowlist; AST gate bans eval/exec/open/getattr/dunders/network; tests run in a resource limited subprocess with an empty environment; the builder never sees the hidden tests; agents that miss 80% of hidden cases are not launched; recursion depth is capped.
-* **Truthful states:** `verified`, `awaiting_external`, `blocked`, `rejected`. An insurance claim is "submitted", never "approved". Missing integrations report blocked instead of pretending.
+Acceptance criteria and the gap analysis that drove v2: [docs/ARCHITECTURE_V2.md](docs/ARCHITECTURE_V2.md). Agent addresses: `python agents_table.py`.
 
-## Project layout
+## Honesty rules (enforced in code)
 
-```
-evoryn/
-  agents/core.py         EVORYN orchestrator (contracts, cards, execution graph, receipts, payment protocol)
-  agents/specialists.py  the 15 specialists
-  agents/infra.py        Treasurer, Verifier, Watchdog, Guardian, Genesis
-  genesis/               forge (design, examine, build), sandbox runner, host for new agents
-  tools/                 email, Twilio, OSM + breach APIs, documents, chain settlement, sandbox providers
-  base.py                EvoAgent: identity, chat + work protocols, Agentverse registration, paid hire()
-  cards.py               ASI:One interactive cards (official uagents_core card schemas)
-  store.py               SQLite: jobs, append only events, payments, registry
-  dashboard/             Mission Control
-run.py                   start everything
-```
+* Prose is never proof. No criteria, no verification. No verification, no payment.
+* Unfetchable sources are `unconfirmed`. A local registry row is not Agentverse registration. Sandbox evidence is `simulated`.
+* Simulated and Stripe test money are labeled everywhere and never counted as settled FET.
+* Missing integrations report blocked instead of pretending.
 
 Built for the SJSU Fetch-a-thon 2026.

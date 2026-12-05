@@ -26,13 +26,13 @@ def _require():
 
 
 def _send_sync(to: str, subject: str, body: str, reply_to: str | None = None,
-               attachments: list[tuple[str, bytes, str]] | None = None) -> dict:
+               attachments: list[tuple[str, bytes, str]] | None = None, message_id: str | None = None) -> dict:
     _require()
     msg = EmailMessage()
     msg["From"] = f"EVORYN <{config.SMTP_USER}>"
     msg["To"] = to
     msg["Subject"] = subject
-    msg["Message-ID"] = email.utils.make_msgid(domain="evoryn.agent")
+    msg["Message-ID"] = message_id or email.utils.make_msgid(domain="evoryn.agent")
     if reply_to:
         msg["Reply-To"] = reply_to
     msg.set_content(body)
@@ -53,8 +53,8 @@ def _send_sync(to: str, subject: str, body: str, reply_to: str | None = None,
 
 
 async def send_email(to: str, subject: str, body: str, reply_to: str | None = None,
-                     attachments: list[tuple[str, bytes, str]] | None = None) -> dict:
-    return await asyncio.to_thread(_send_sync, to, subject, body, reply_to, attachments)
+                     attachments: list[tuple[str, bytes, str]] | None = None, message_id: str | None = None) -> dict:
+    return await asyncio.to_thread(_send_sync, to, subject, body, reply_to, attachments, message_id)
 
 
 def _decode(v: str | None) -> str:

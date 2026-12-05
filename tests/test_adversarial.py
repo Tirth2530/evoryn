@@ -38,6 +38,7 @@ try:
 except UnsafeCode:
     ok("run_code refuses unsafe code", True)
 ok("infinite loop is killed by CPU limit/timeout", not run_code("def run(i):\n    while True: pass", [{}], timeout=8)[0]["ok"])
+ok("getattr/dunder escapes blocked before execution", bool(static_check("def run(i):\n    return [].__class__.__mro__")))
 ok("good code runs in sandbox", run_code("import re\ndef run(i): return {'x': re.sub('a','b',i['t'])}", [{"t": "aa"}])[0]["result"] == {"x": "bb"})
 ok("compare normalizes money", compare({"d": "$149.00"}, {"d": "149"})[0])
 ok("compare catches wrong null", not compare({"d": None}, {"d": "0"})[0])
@@ -58,9 +59,9 @@ ok("other job's approvals don't leak", not approved("j2", "support@carrier.examp
 
 async def money():
     print("Money")
-    ok("simulated tx never verified", not (await _check({"kind": "transaction", "ref": "SIM-abc", "detail": {}}))[0])
-    ok("unknown evidence kind rejected", not (await _check({"kind": "vibes", "ref": "trust me"}))[0])
-    ok("SMTP refusal fails verification", not (await _check({"kind": "email_sent", "ref": "<x>", "detail": {"refused": {"a@b": "550"}}}))[0])
+    ok("simulated tx never confirmed", (await _check({"kind": "transaction", "ref": "SIM-abc", "detail": {}}))[0] == "simulated")
+    ok("unknown evidence kind rejected", (await _check({"kind": "vibes", "ref": "trust me"}))[0] == "failed")
+    ok("SMTP refusal fails verification", (await _check({"kind": "email_sent", "ref": "<x>", "detail": {"refused": {"a@b": "550"}}}))[0] == "failed")
 
     from evoryn.agents.infra import treasurer_work
     from evoryn.base import WorkContext
@@ -92,10 +93,9 @@ async def money():
     ok("reserve over cap is blocked", r2.status == "blocked")
     r3 = await tw("reserve", "h3", -5)
     ok("negative amount rejected", r3.status == "blocked")
-    s1 = await tw("settle", "h1", 0.6)
-    s2 = await tw("settle", "h1", 0.6)
-    ok("duplicate settle pays once", s2.data.get("duplicate") is True and len([p for p in store.payments("jb") if p["state"] == "settled"]) == 1)
-    ok("simulated settle labeled unverified", s1.data["rail"] == "ledger_sim" and not s1.data["verified"])
+    rel = await tw("release", "h1", 0.6)
+    rel2 = await tw("release", "h1", 0.6)
+    ok("release is idempotent (compare-and-set)", rel.data["state"] == "released" and rel2.data["state"] == "released")
 
 
 asyncio.run(money())

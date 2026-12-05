@@ -1,12 +1,12 @@
-# EVORYN agents on Agentverse
+# EVORYN agents
 
 Regenerate after setting your own `EVORYN_SEED_PREFIX`: `python agents_table.py` (addresses below are for the default dev seed).
 
 | Agent | Skill | Address | Job |
 |---|---|---|---|
 | EVORYN | `evoryn` | `agent1qdhwc292rpd0axqnqt7sd80qw6pgwmng9wnp4t7t59vfg9e79dlkqv6m8y7` | Front door in ASI:One |
-| EVORYN Treasurer | `treasurer` | `agent1qdr4yg4wghhl3eemhlu9mqhappx8yftxtqvc9m2sql0x3eavl4jgwatp69y` | Holds the job budget and pays agents only for verified work. |
-| EVORYN Verifier | `verifier` | `agent1q0euskktl7rlh0gylhv8rawh9lxvugnrlnzw55qw5t045d90cv85ygjmdj5` | Independent proof checker. Prose is never proof. |
+| EVORYN Treasurer | `treasurer` | `agent1qdr4yg4wghhl3eemhlu9mqhappx8yftxtqvc9m2sql0x3eavl4jgwatp69y` | Holds the job budget and pays agents only for verified outcomes. |
+| EVORYN Verifier | `verifier` | `agent1q0euskktl7rlh0gylhv8rawh9lxvugnrlnzw55qw5t045d90cv85ygjmdj5` | Independent proof checker. Fails closed. Prose is never proof. |
 | EVORYN Watchdog | `watchdog` | `agent1qv0m98640tznudwzt6f6jfhku2pwjax803v4huklxakrkyk0rwkzu9pekky` | Keeps the crew alive: health checks, retries, failover. |
 | EVORYN Guardian | `guardian` | `agent1qgkejql2ph7av389jnjtw7vycxlfk730kmzjsn52d8ejgtrhww6rss7snvv` | Policy gate: every outside action needs your yes. |
 | EVORYN Genesis | `genesis` | `agent1qdhjsxvmvls9dd3r37pfgtu2fcyh2x0mmfnu8h3tgyw9yqttl08h5nlwmhy` | Builds, tests and launches a new specialist agent when none exists. |

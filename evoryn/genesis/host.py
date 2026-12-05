@@ -1,47 +1,141 @@
-"""Hosts generated agents: each gets its own uAgent identity, chat + work protocols and Agentverse profile."""
+"""Hosts Genesis agents. Each keeps one identity across versions: the active handler is read at call time,
+so an evolved version takes over without a new address."""
 from __future__ import annotations
 
 import asyncio
 import json
+import time
+import re
 
 from .. import config, store
 from ..base import REGISTRY, AgentSpec, EvoAgent, WorkContext, WorkOutput
-from ..contracts import Evidence, TaskStatus
+from ..contracts import Evidence, TaskStatus, loads
+from ..outcome import get_path, judge
 from ..tools import doc_tools
 from .sandbox_run import run_code
 
+V = TaskStatus
 
-def make_spec(manifest: dict) -> AgentSpec:
+
+def _resolve_ref(ref, inputs: dict, steps: dict):
+    if not isinstance(ref, str) or not ref.startswith("$"):
+        return ref
+    if ref.startswith("$input."):
+        return get_path(inputs, ref[len("$input."):])
+    m = re.match(r"^\$steps\.([\w-]+)\.(.+)$", ref)
+    if m and m.group(1) in steps:
+        return get_path(steps[m.group(1)], m.group(2))
+    return None
+
+
+def _code_work(manifest: dict):
     folder = config.GENERATED_DIR / manifest["skill"]
-    code = (folder / "handler.py").read_text()
+    arch = manifest.get("archetype", "transform")
 
     async def work(wc: WorkContext) -> WorkOutput:
-        doc = doc_tools.load_document(wc.inputs) if not wc.inputs.get("text") else {"pages": [wc.inputs["text"]], "source": "text"}
-        text = "\n".join(doc["pages"]) or str(wc.inputs.get("request", ""))
-        flags = doc_tools.screen_injection(text)
-        res = (await asyncio.to_thread(run_code, code, [{"text": text}]))[0]
+        code = (folder / "handler.py").read_text()  # always the ACTIVE version
+        version = (store.active_version(manifest["skill"]) or {}).get("version", 1)
+        if arch == "transform":
+            doc = doc_tools.load_document(wc.inputs) if not wc.inputs.get("text") else {"pages": [wc.inputs["text"]]}
+            text = "\n".join(doc["pages"]) or str(wc.inputs.get("request", ""))
+            payload = {"text": text}
+        else:
+            text = ""
+            payload = {k: v for k, v in wc.inputs.items() if not k.startswith("_")}
+        res = (await asyncio.to_thread(run_code, code, [payload]))[0]
         if not res.get("ok"):
-            return WorkOutput(status=TaskStatus.FAILED.value, summary=f"{manifest['name']} crashed: {res.get('error')}")
+            return WorkOutput(status=V.FAILED.value, summary=f"{manifest['name']} v{version} crashed: {res.get('error')}")
         out = res["result"]
-        found = {k: v for k, v in out.items() if v not in (None, "")}
-        # provenance in code: every extracted value must literally appear in the document
-        unsupported = [k for k, v in found.items() if str(v).lower() not in text.lower()]
-        for k in unsupported:
-            found.pop(k)
-        return WorkOutput(
-            summary=f"{manifest['name']} extracted {len(found)}/{len(manifest['fields'])} fields: " +
-                    ", ".join(f"{k} = {v}" for k, v in found.items()) + (" (ignored embedded instructions)" if flags else ""),
-            data={"fields": {k: {"value": v} for k, v in found.items()}, "missing": [f for f in manifest["fields"] if f not in found],
-                  "generated_by": "genesis", "code_sha256": manifest.get("code_sha256")},
-            evidence=[Evidence(kind="document", ref=manifest.get("code_sha256", "")[:16], detail={"agent": manifest["skill"], "fields": list(found)})])
+        ev = [Evidence(kind="computation", ref=f"{manifest['skill']}@v{version}", detail={"code_sha256": manifest.get("code_sha256", "")})]
+        if arch == "transform":
+            found = {k: v for k, v in out.items() if v not in (None, "")}
+            unsupported = [k for k, v in found.items() if str(v).lower() not in text.lower()]
+            for k in unsupported:  # provenance in code: a value must literally appear in the document
+                found.pop(k)
+            flags = doc_tools.screen_injection(text)
+            return WorkOutput(
+                summary=f"{manifest['name']} v{version} extracted {len(found)}/{len(manifest['fields'])}: "
+                        + ", ".join(f"{k} = {v}" for k, v in found.items()) + (" (ignored embedded instructions)" if flags else ""),
+                data={"fields": {k: {"value": v} for k, v in found.items()}, "missing": [f for f in manifest["fields"] if f not in found],
+                      "unsupported": unsupported, "version": version, "input_text": text[:4000]},
+                evidence=ev)
+        return WorkOutput(summary=f"{manifest['name']} v{version}: {json.dumps(out)[:300]}", data={"result": out, "version": version}, evidence=ev)
 
+    return work
+
+
+def _composite_work(manifest: dict):
+    wf = manifest["workflow"]
+
+    async def work(wc: WorkContext) -> WorkOutput:
+        steps_out: dict[str, dict] = {}
+        ok_all, notes = True, []
+        for st in wf["steps"]:
+            inputs = {k: _resolve_ref(v, wc.inputs, steps_out) for k, v in (st.get("inputs") or {}).items()}
+            res = await wc.hire(st["skill"], st.get("goal", manifest["capability"]), {**inputs, "request": wc.inputs.get("request", "")})
+            d = loads(res.data_json, {}) or {}
+            steps_out[st["id"]] = {"data": d, "summary": res.summary, "status": res.status}
+            ok = res.status in {V.VERIFIED.value, V.AWAITING_EXTERNAL.value}
+            ok_all &= ok
+            notes.append(f"{st['skill']}: {res.status}")
+        output = {k: _resolve_ref(v, wc.inputs, steps_out) for k, v in (wf.get("output") or {}).items()}
+        return WorkOutput(status=V.DELIVERED.value, summary=f"{manifest['name']} ran {len(wf['steps'])} sub agents ({'; '.join(notes)}).",
+                          data={"output": output, "steps_ok": ok_all, "steps": {k: {"status": v["status"], "summary": v["summary"][:200]} for k, v in steps_out.items()}},
+                          evidence=[Evidence(kind="computation", ref=f"{manifest['skill']}:workflow", detail={"steps": notes})])
+
+    return work
+
+
+def _monitor_work(manifest: dict):
+    mon = manifest["monitor"]
+
+    async def work(wc: WorkContext) -> WorkOutput:
+        inputs = {**(mon.get("watch_inputs") or {}), **{k: v for k, v in wc.inputs.items() if not k.startswith("_")}}
+        res = await wc.hire(mon["watch_skill"], f"observe for {manifest['capability']}", inputs)
+        d = loads(res.data_json, {}) or {}
+        verdict = judge(mon["condition"], d, loads(res.evidence_json, []) or [], res.status)
+        if wc.inputs.get("register_for_user"):
+            from ..contracts import Commitment
+
+            c = Commitment(user=wc.inputs["register_for_user"], kind="monitor", goal=wc.inputs.get("on_fire_goal") or manifest["capability"],
+                           next_at=None, interval_s=float(mon.get("interval_s") or 3600), monitor_skill=mon["watch_skill"],
+                           monitor_inputs=inputs, condition=mon["condition"])
+            c.next_at = time.time() + c.interval_s
+            store.save_commitment(c.model_dump())
+        return WorkOutput(summary=f"{manifest['name']}: condition {'MET' if verdict['passed'] else 'not met'} "
+                                  f"({'; '.join(r['detail'] for r in verdict['results'])[:200]})",
+                          data={"condition_met": verdict["passed"], "observed": {k: v for k, v in d.items() if not k.startswith("_")}, "checks": verdict["results"]},
+                          evidence=[Evidence(kind="computation", ref=f"{manifest['skill']}:check", detail={"met": verdict["passed"]})])
+
+    return work
+
+
+CRITERIA = {
+    "transform": lambda m: [{"type": "count", "path": "fields", "op": ">=", "value": max(1, (len(m["fields"]) + 1) // 2),
+                             "description": "at least half the fields, each found verbatim in the input"},
+                            {"type": "count", "path": "unsupported", "op": "==", "value": 0, "description": "no unsupported values"}],
+    "verifier": lambda m: [{"type": "field", "path": "result.reason", "description": "verdict with a reason"}],
+    "optimizer": lambda m: [{"type": "field", "path": "result", "description": "solution returned"}],
+    "composite": lambda m: [{"type": "field", "path": "steps_ok", "description": "every sub agent's outcome verified"}],
+    "monitor": lambda m: [{"type": "field", "path": "observed", "description": "observation recorded"}],
+}
+
+
+def make_spec(manifest: dict) -> AgentSpec:
+    arch = manifest.get("archetype", "transform")
+    work = {"composite": _composite_work, "monitor": _monitor_work}.get(arch, _code_work)(manifest)
+    tools = {"composite": [f"Composes: {', '.join(s['skill'] for s in manifest.get('workflow', {}).get('steps', []))}"],
+             "monitor": [f"Watches: {manifest.get('monitor', {}).get('watch_skill')}"]}.get(arch, [f"Generated code, isolated with {manifest.get('isolation', '?')}"])
     return AgentSpec(
         skill=manifest["skill"], name=manifest["name"], tagline=manifest["tagline"],
-        description=f"Built by EVORYN Genesis for: {manifest['capability']}. Method: {manifest.get('method', '')}. "
-                    f"Passed {manifest['hidden_passed']}/{manifest['hidden_total']} hidden tests before launch.",
-        capabilities=[manifest["capability"]], tools=["Sandboxed deterministic parser (generated)"], price_fet=float(manifest.get("price_fet", 0.5)),
-        work=work, generated=True, version=manifest.get("version", "1.0.0"),
-        real=["Deterministic extraction with code-checked provenance"], starter_prompts=[f"Extract {', '.join(manifest['fields'])} from: <paste>"])
+        description=f"Built by EVORYN Genesis ({arch}) for: {manifest['capability']}. {manifest.get('rationale', '')} "
+                    + (f"Won a tournament with {manifest.get('hidden')} hidden tests." if manifest.get("hidden") else ""),
+        capabilities=[manifest["capability"]], tools=tools, price_fet=float(manifest.get("price_fet", 0.5)), work=work,
+        generated=True, version=str(manifest.get("version", 1)), archetype=arch,
+        capability_tags=manifest.get("tags") or (["extraction", "documents"] if arch == "transform" else [arch]),
+        criteria=CRITERIA[arch](manifest), real=[] if arch in {"composite", "monitor"} else ["Deterministic isolated execution with provenance checks"],
+        subcontracts=[s["skill"] for s in manifest.get("workflow", {}).get("steps", [])] + ([manifest["monitor"]["watch_skill"]] if arch == "monitor" else []),
+        starter_prompts=[f"{manifest['capability']}"])
 
 
 async def launch(manifest: dict) -> EvoAgent:
@@ -52,19 +146,17 @@ async def launch(manifest: dict) -> EvoAgent:
     evo = EvoAgent(make_spec(manifest), port=None if config.USE_MAILBOX else config.BASE_PORT + 50 + n)
     asyncio.get_running_loop().create_task(evo.agent.run_async())
     await asyncio.sleep(1.0)
-    if config.AGENTVERSE_API_KEY and config.USE_MAILBOX:
-        ok = await evo.register_on_agentverse()
-        store.mark_registered(evo.skill, ok)
+    if config.AGENTVERSE_API_KEY and config.USE_MAILBOX and config.flag("EVORYN_PUBLISH", False):
+        store.mark_registered(evo.skill, await evo.register_on_agentverse())
     return evo
 
 
 def load_all() -> list[EvoAgent]:
-    """At boot: re-create every previously generated agent so they keep their identity and stay hireable."""
+    """At boot: re-create every previously generated agent so it keeps its identity and stays hireable."""
     out = []
     for folder in sorted(config.GENERATED_DIR.glob("*/manifest.json")):
         try:
-            m = json.loads(folder.read_text())
-            out.append(EvoAgent(make_spec(m)))
+            out.append(EvoAgent(make_spec(json.loads(folder.read_text()))))
         except Exception as e:  # a broken generated agent must not take the company down
             print(f"[genesis] skipping {folder.parent.name}: {e}")
     return out
