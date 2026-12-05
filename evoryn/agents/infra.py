@@ -267,22 +267,9 @@ LOCAL_KINDS = {"document", "computation", "calendar_ics", "test_report"}
 
 
 async def _fetch_page(url: str) -> tuple[str, str, str]:
-    """(state, note, page text). Reachability alone never proves a claim; callers check the text."""
-    try:
-        async with httpx.AsyncClient(timeout=8, follow_redirects=True, headers={"User-Agent": "Mozilla/5.0 EVORYN-verifier"}) as c:
-            r = await c.get(url)
-        if r.status_code < 400:
-            import html as _html
+    from .. import fetch
 
-            raw = re.sub(r"(?is)<(script|style|noscript|svg|head)[^>]*>.*?</\1>", " ", r.text[:600_000])
-            raw = re.sub(r"(?i)<br\s*/?>|</(p|div|li|h[1-6]|tr|section|article)>", ". ", raw)  # keep sentence boundaries
-            text = _html.unescape(re.sub(r"<[^>]+>", " ", raw)).replace("\xa0", " ")
-            return C.CONFIRMED.value, f"fetched (HTTP {r.status_code})", re.sub(r"\s+", " ", text)
-        if r.status_code in {401, 403, 429}:
-            return C.UNCONFIRMED.value, f"exists but blocked automated fetch (HTTP {r.status_code})", ""
-        return C.FAILED.value, f"HTTP {r.status_code}", ""
-    except Exception as e:
-        return C.UNCONFIRMED.value, f"could not fetch ({type(e).__name__})", ""
+    return await fetch.read(url)
 
 
 async def _fetch_ok(url: str) -> tuple[str, str]:

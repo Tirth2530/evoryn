@@ -110,19 +110,39 @@ def claim_terms(text: str, limit: int = 6) -> list[str]:
 STOP = {"should", "would", "could", "their", "there", "these", "those", "about", "which", "other", "within", "without", "between"}
 
 
-def claims_from(answer: str, limit: int = 6) -> list[dict]:
-    """Structured claims, one per sentence of the answer: its text, figures with units, years, subject words,
-    negation and comparison direction. The Verifier needs ONE source sentence that states a claim (see entail.py)."""
+def _clean_claim(s: str) -> str:
+    s = re.sub(r"\(?\[([^\]]*)\]\((https?://[^)]+)\)\)?", " ", s)  # drop markdown citation links
+    s = re.sub(r"https?://\S+", " ", s).replace("**", "").replace("|", " ")
+    return re.sub(r"\s+", " ", s).strip(" -:")
+
+
+def claims_from(answer: str, limit: int = 6, url: str = "") -> list[dict]:
+    """Structured claims (text, figures with units, years, subject words, negation, direction). With a url, only the
+    sentences the answer attributes to that source (they link or name it) are used, so a page is never judged against
+    what a different source said. Sentences with figures come first. The Verifier needs ONE source sentence that
+    states a claim (see entail.py)."""
+    from urllib.parse import urlparse
+
     from ..entail import make_claim, sentences
 
-    out = [make_claim(s) for s in sentences(answer or "")]
-    return [c for c in out if c["subject"] and (c["figures"] or len(c["subject"]) >= 2)][:limit]
+    sents = sentences(answer or "")
+    if url:
+        base = url.split("?")[0].rstrip("/")
+        dom = urlparse(url).netloc.lower().removeprefix("www.")
+        mine = [x for x in sents if base in x or (dom and dom in x.lower())]
+        sents = mine or sents
+    out = [make_claim(_clean_claim(x)) for x in sents]
+    out = [c for c in out if c["text"] and c["subject"] and (c["figures"] or len(c["subject"]) >= 2)
+           and not re.match(r"(?i)(as of|i found|here (is|are)|these are|below|note:?)\b", c["text"])]
+    out.sort(key=lambda c: not c["figures"])
+    return out[:limit]
 
 
 def citations_to_evidence(citations: list[dict], limit: int = 6, answer: str = "") -> list[Evidence]:
-    claims = claims_from(answer if isinstance(answer, str) else "")
+    ans = answer if isinstance(answer, str) else ""
     good = [c for c in (citations if isinstance(citations, list) else []) if isinstance(c, dict) and str(c.get("url", "")).startswith("http")]
-    return [Evidence(kind="web_citation", ref=c["url"], detail={"title": str(c.get("title") or ""), "claims": claims}) for c in good[:limit]]
+    return [Evidence(kind="web_citation", ref=c["url"], detail={"title": str(c.get("title") or ""), "claims": claims_from(ans, url=c["url"])})
+            for c in good[:limit]]
 
 
 def user_of(job_id: str) -> str:

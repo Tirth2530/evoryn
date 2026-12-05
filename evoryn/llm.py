@@ -200,5 +200,42 @@ def clean_search(r: Any) -> dict:
     return {"answer": answer.strip(), "citations": cites}
 
 
+SOURCE_HINT = ("Cite pages anyone can open without a login, CAPTCHA or bot check: official government and court pages "
+               "(.gov, selfhelp.courts.ca.gov), public code sites (california.public.law, codes.findlaw.com), Wikipedia, "
+               "manufacturer and publisher pages. Avoid sites that block automated readers (justia, nolo, apartments.com, "
+               "zillow, yelp, reddit, rentcafe). Put each source's link right after the sentence it supports.")
+
+
+async def _readable(citations: list[dict]) -> list[dict]:
+    import asyncio
+
+    from . import fetch
+
+    async def ok(c):
+        try:
+            st, _, _ = await fetch.read(c["url"])
+            return st == "confirmed"
+        except Exception:
+            return False
+    flags = await asyncio.gather(*(ok(c) for c in citations[:6]))
+    return [c for c, f in zip(citations, flags) if f]
+
+
 async def web_search(query: str, instructions: str = "") -> dict:
-    return clean_search(await _web_search_raw(query, instructions))
+    """Live search whose sources the Verifier can actually read. If none of the cited pages can be opened (bot walls),
+    search once more excluding those sites, and keep whichever answer has more readable sources."""
+    from urllib.parse import urlparse
+
+    first = clean_search(await _web_search_raw(query, (instructions + "\n" if instructions else "") + SOURCE_HINT))
+    if config.flag("EVORYN_TEST_MODE", False) or not first["citations"] or not config.flag("EVORYN_SEARCH_RECHECK", True):
+        return first
+    good = await _readable(first["citations"])
+    if good:
+        return first
+    bad = sorted({urlparse(c["url"]).netloc.removeprefix("www.") for c in first["citations"]})
+    try:
+        second = clean_search(await _web_search_raw(query, (instructions + "\n" if instructions else "") + SOURCE_HINT
+                                                    + f" Do NOT cite these sites, they refuse automated readers: {', '.join(bad)}."))
+    except Exception:
+        return first
+    return second if second["citations"] and await _readable(second["citations"]) else first
