@@ -112,6 +112,11 @@ async def main():
 
     print(f"  Mission Control: http://{bind_host()}:{config.DASHBOARD_PORT}/?token={token()}\n")
 
+    # uagents gives Almanac API calls a 1 second timeout. One batch registration for 22 agents never finishes in 1 s,
+    # so Agentverse never sees a fresh registration and shows the agents as inactive. Give it real time.
+    import uagents.registration as _reg
+
+    _reg.ALMANAC_API_TIMEOUT_SECONDS = float(config.env("EVORYN_ALMANAC_TIMEOUT_S", "45"))
     bureau = Bureau(agents=[a.agent for a in agents], port=config.BASE_PORT)
     tasks = background_tasks(agents)
     if "--no-dashboard" not in sys.argv:

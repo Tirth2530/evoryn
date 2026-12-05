@@ -56,6 +56,8 @@ async def _create(client, kwargs: dict) -> Any:
     Try the request as written, then drop/rename whatever the API says it doesn't support."""
     kw = dict(kwargs)
     learned = _ADJUST.setdefault(kw.get("model", ""), set())
+    if not learned and re.match(r"^(gpt-[5-9]|o\d)", str(kw.get("model", ""))):
+        learned |= {"max_tokens", "temperature"}  # reasoning models: known up front, no wasted 400s
     for fix in learned:  # apply what this model already told us, so we don't pay for the same 400 every call
         _apply(kw, fix)
     for _ in range(3):
