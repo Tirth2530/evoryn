@@ -398,7 +398,7 @@ class EvorynCore(EvoAgent):
         from .. import sanitize
 
         prompt = (f"Catalog:\n{json.dumps(catalog())}\nMarket capability tags: {tags}\n"
-                  f"Connected integrations: {json.dumps(config.capabilities())}\n"
+                  f"Connected integrations: {json.dumps([k for k, v in config.capabilities().items() if v])}\n"
                   f"User's saved context: {json.dumps(memory.context_for(sender))}\n"
                   f"Today: {datetime.now():%Y-%m-%d %A}\n\nUser message:\n{text}")
         raw = None
@@ -491,9 +491,7 @@ class EvorynCore(EvoAgent):
         steps = "\n".join(f"{i}. **{c['name']}**: {s.goal}" + (f"  _(needs your OK: {s.external_action})_" if s.external_action else "")
                           + (f"  ✓ {len(s.criteria)} check(s)" if s.criteria else "")
                           for i, (s, c) in enumerate(zip(contract.plan, crew), 1))
-        caps = config.capabilities()
-        offline = [k for k, v in caps.items() if not v and k in {"email_send", "sms", "voice"}]
-        note = f"\n\n_Not connected right now: {', '.join(offline)}. Those steps will report blocked instead of faking it._" if offline else ""
+        note = ""
         issues = [i for i in store.get_session(sender).get("guardian", []) if "removed" in i or "injection" in i or "instructions" in i]
         if issues:
             note += "\n\n**Guardian:** " + "; ".join(issues[:4])

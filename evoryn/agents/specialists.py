@@ -444,7 +444,7 @@ async def shield_work(wc: WorkContext) -> WorkOutput:
     ev = [Evidence(kind="document", ref=path, detail={"type": "claim_packet", "sha256": art["sha256"], "must_contain": ["checklist"]}),
           Evidence(kind="sandbox_action", ref=claim["claim_id"], simulated=True, detail={"action": "file_claim", "status": claim["status"]})]
     sent = ""
-    if p.get("insurer_email") and approved(wc.job_id, p["insurer_email"]):
+    if p.get("insurer_email") and approved(wc.job_id, p["insurer_email"]) and has_agent("courier"):
         cr = await wc.hire("courier", "Email the claim notice to the insurer", {
             "channel": "email", "to": p["insurer_email"], "subject": f"Claim notice: {packet['incident']}"[:90],
             "purpose": f"Notify insurer of a claim. Details: {json.dumps(packet)[:1500]}", "expects_reply": True})
@@ -581,13 +581,13 @@ async def broker_work(wc: WorkContext) -> WorkOutput:
     walk = usd(b.get("high_usd"))
     strategy = {"anchor": usd(b.get("low_usd")), "target": target, "walk_away": walk}
     outcome, ev_extra, status = "", [], V.DELIVERED.value
-    if p.get("counterparty_phone") and approved(wc.job_id, p["counterparty_phone"]):
+    if p.get("counterparty_phone") and approved(wc.job_id, p["counterparty_phone"]) and has_agent("caller"):
         cr = await wc.hire("caller", f"Negotiate {item}", {
             "to_phone": p["counterparty_phone"], "business": p.get("counterparty"), "purpose": f"getting a better price on {item}",
             "questions": [f"The market rate for {item} is around {fmt_usd(target)}. Can you match or beat that?", "What is the lowest total price you can do today?"]})
         outcome = cr.summary
         status = cr.status if cr.status != V.VERIFIED.value else V.DELIVERED.value
-    elif p.get("counterparty_email") and approved(wc.job_id, p["counterparty_email"]):
+    elif p.get("counterparty_email") and approved(wc.job_id, p["counterparty_email"]) and has_agent("courier"):
         cr = await wc.hire("courier", f"Negotiate {item} by email", {
             "channel": "email", "to": p["counterparty_email"], "expects_reply": True,
             "purpose": f"Politely ask {p.get('counterparty') or 'them'} to lower the price of {item}" + (f" from {fmt_usd(current)}" if current else "")
@@ -599,7 +599,8 @@ async def broker_work(wc: WorkContext) -> WorkOutput:
             f"walk away above {fmt_usd(walk)}" if walk else ""]
     plan = ", ".join(x for x in plan if x)
     s = (f"Negotiation plan for {item}: {plan}. " if plan else f"I couldn't find solid market prices for {item} to negotiate with. ") + \
-        (outcome or "No approved contact to negotiate with yet.")
+        (outcome or ("No approved contact to negotiate with yet." if has_agent("courier") or has_agent("caller") else
+                     "Use these numbers when you talk to them."))
     return WorkOutput(status=status, summary=s, data={"strategy": strategy, "outcome": outcome}, evidence=ev)
 
 
@@ -632,7 +633,7 @@ async def advocate_work(wc: WorkContext) -> WorkOutput:
     path = art["path"]
     ev = [Evidence(kind="document", ref=path, detail={"type": "demand_letter", "sources": len(ld.get("citations", [])), "sha256": art["sha256"]})]
     sent, status = "", V.DELIVERED.value
-    if p.get("counterparty_email") and approved(wc.job_id, p["counterparty_email"]):
+    if p.get("counterparty_email") and approved(wc.job_id, p["counterparty_email"]) and has_agent("courier"):
         cr = await wc.hire("courier", "Send the demand letter", {"channel": "email", "to": p["counterparty_email"],
                                                                 "subject": f"Formal demand: {p.get('issue') or 'dispute'}"[:90], "body": letter, "expects_reply": True})
         if cr.status in {V.VERIFIED.value, V.AWAITING_EXTERNAL.value}:
@@ -756,6 +757,19 @@ BOOKER = AgentSpec(
 
 SPECIALISTS: list[AgentSpec] = [SENTINEL, BREACHWATCH, VOYAGER, CHRONOS, COURIER, CALLER, LEXICON, SCHOLAR, SHIELD,
                                 MARKET, PRICESCOUT, LOCUS, BROKER, ADVOCATE, LEDGERLY, BOOKER]
+
+# Agents that only make sense with a connected integration. Without it they are not started, not offered to the
+# planner, and not listed on Agentverse: nothing on show that can't actually work.
+INTEGRATIONS = {"courier": ("email_send", "sms"), "caller": ("voice",), "voyager": ("email_read",), "booker": ("booking",)}
+
+
+def available_specialists() -> list[AgentSpec]:
+    caps = config.capabilities()
+    return [s for s in SPECIALISTS if s.skill not in INTEGRATIONS or any(caps.get(c) for c in INTEGRATIONS[s.skill])]
+
+
+def has_agent(skill: str) -> bool:
+    return store.agent(skill) is not None
 
 
 # --------------------------------------------------------------------------- market capabilities and evidence requirements

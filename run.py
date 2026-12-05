@@ -15,7 +15,7 @@ from uagents import Bureau
 from evoryn import config, store
 from evoryn.agents.core import EvorynCore
 from evoryn.agents.infra import INFRA, make_agent
-from evoryn.agents.specialists import SPECIALISTS
+from evoryn.agents.specialists import INTEGRATIONS, SPECIALISTS, available_specialists
 from evoryn.base import REGISTRY, EvoAgent
 from evoryn.genesis.host import load_all
 from evoryn.tools import chain
@@ -26,10 +26,15 @@ for noisy in ("httpx", "urllib3", "aiohttp.access", "uvicorn.access"):
 
 
 def build() -> list[EvoAgent]:
+    # 22 mailbox agents polling Agentverse every second from one machine is what produces the occasional
+    # "503 upstream connect error" lines. Every 3 s is still quick for chat and much kinder to the server.
+    import uagents.mailbox as _mb
+
+    _mb.MAILBOX_POLL_INTERVAL_SECONDS = float(config.env("EVORYN_MAILBOX_POLL_S", "3"))
     core = EvorynCore()
     agents: list[EvoAgent] = [core]
     agents += [make_agent(s) for s in INFRA]
-    agents += [EvoAgent(s) for s in SPECIALISTS]
+    agents += [EvoAgent(s) for s in available_specialists()]
     agents += load_all()
 
     return agents
@@ -88,11 +93,47 @@ async def _fund_agents(agents):
         await asyncio.sleep(4)
 
 
+async def _agentverse_refresh(agents):
+    """Agentverse's dashboard keeps the status it saw at the moment an agent registered. On startup that moment is
+    often a beat before the Almanac marks the agent active, so the dashboard says 'Inactive' while the agent is in
+    fact reachable. Re-register once everything has settled, then every 15 minutes, so the dashboard stays right.
+    Also removes agents this deployment doesn't run (an integration is off), so nothing dead is listed."""
+    if not (config.AGENTVERSE_API_KEY and config.USE_MAILBOX and config.flag("EVORYN_PUBLISH", False)):
+        return
+    log = logging.getLogger("evoryn")
+    from uagents.mailbox import unregister_in_agentverse
+    from uagents_core.config import AgentverseConfig
+    from uagents_core.identity import Identity
+    from uagents_core.registration import AgentverseDisconnectRequest
+
+    running = {a.skill for a in agents}
+    for s in SPECIALISTS:
+        if s.skill not in running:
+            addr = Identity.from_seed(f"{config.SEED_PREFIX}:{s.skill}", 0).address
+            try:
+                r = await unregister_in_agentverse(AgentverseDisconnectRequest(user_token=config.AGENTVERSE_API_KEY), addr, AgentverseConfig())
+                log.info(f"removed {s.name} from Agentverse (needs {' or '.join(INTEGRATIONS.get(s.skill, ()))}): {'ok' if r.success else r.detail}")
+            except Exception as e:
+                log.info(f"could not remove {s.name} from Agentverse: {e}")
+    await asyncio.sleep(75)
+    while True:
+        ok = 0
+        for a in agents:
+            try:
+                ok += bool(await a.register_on_agentverse())
+            except Exception:
+                pass
+            await asyncio.sleep(1.5)
+        log.info(f"Agentverse status refreshed for {ok}/{len(agents)} agents")
+        await asyncio.sleep(900)
+
+
 def background_tasks(agents) -> list[asyncio.Task]:
     """Schedulers run as plain asyncio tasks so they don't depend on uAgents startup hooks (which wait on network)."""
     core = agents[0]
     return [asyncio.create_task(core.background()), asyncio.create_task(_health_loop()), asyncio.create_task(_treasury_check()),
-            asyncio.create_task(_payment_sweep()), asyncio.create_task(_fund_agents(agents))]
+            asyncio.create_task(_payment_sweep()), asyncio.create_task(_fund_agents(agents)),
+            asyncio.create_task(_agentverse_refresh(agents))]
 
 
 async def main():
@@ -104,10 +145,11 @@ async def main():
     for p in probs:
         logging.getLogger("evoryn").warning(f"not production safe: {p}")
     agents = build()
+    store.forget_agents_except({a.skill for a in agents})
     print("\n  EVORYN agents")
     for a in agents:
         print(f"   {a.spec.name:<28} {a.address}")
-    print(f"\n  Capabilities: {config.capabilities()}")
+    print(f"\n  Connected: {', '.join(k for k, v in config.capabilities().items() if v)}")
     from evoryn.dashboard.app import bind_host, token
 
     print(f"  Mission Control: http://{bind_host()}:{config.DASHBOARD_PORT}/?token={token()}\n")

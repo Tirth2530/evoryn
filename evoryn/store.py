@@ -583,3 +583,11 @@ def artifact_record(sha256: str, job_id: str, agent: str, path: str, name: str) 
 def artifact_for(job_id: str, sha_prefix: str) -> dict | None:
     r = _q("SELECT * FROM artifacts WHERE job_id=? AND sha256 LIKE ?", (job_id, sha_prefix + "%"))
     return dict(r[0]) if len(r) == 1 else None
+
+
+def forget_agents_except(keep: set[str]) -> list[str]:
+    """Drop registry rows for built-in agents that are not running this time (generated agents are kept)."""
+    gone = [r["skill"] for r in _q("SELECT skill FROM agents WHERE generated=0") if r["skill"] not in keep]
+    for s in gone:
+        _x("DELETE FROM agents WHERE skill=?", (s,))
+    return gone
