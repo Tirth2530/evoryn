@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from uuid import uuid4
 
 TMP = tempfile.mkdtemp(prefix="evoryn_demo_")
-os.environ.update({"EVORYN_DATA_DIR": TMP, "EVORYN_MAILBOX": "false", "OPENAI_API_KEY": "", "SMTP_USER": "", "AGENTVERSE_API_KEY": "",
+os.environ.update({"CALCOM_API_KEY": "cal_fake", "CALCOM_EVENT_TYPE_ID": "4242", "EVORYN_DATA_DIR": TMP, "EVORYN_MAILBOX": "false", "OPENAI_API_KEY": "", "SMTP_USER": "", "AGENTVERSE_API_KEY": "",
                    "EVORYN_PAYMENT_RAIL": "ledger_sim", "EVORYN_CHAOS": "1", "EVORYN_GENESIS_CANDIDATES": "3", "EVORYN_TICK_S": "2"})
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -26,7 +26,7 @@ from evoryn import config, llm, store  # noqa: E402
 from evoryn.tools import email_tools, web_tools  # noqa: E402
 
 CAPS = {"llm": True, "web_search": True, "email_send": True, "email_read": True, "sms": False, "voice": False,
-        "agentverse": False, "stripe_test": False}
+        "agentverse": False, "stripe_test": False, "booking": True}
 config.capabilities = lambda: dict(CAPS)
 import evoryn.agents.common as common  # noqa: E402
 import evoryn.agents.infra as infra  # noqa: E402
@@ -94,6 +94,28 @@ async def fake_web_search(query: str, instructions: str = ""):
 
 
 llm.web_search = fake_web_search
+
+# Cal.com fake with server side state, so the Verifier's readback is a separate lookup, not an echo
+from evoryn.tools import calcom  # noqa: E402
+
+BOOKINGS: dict[str, dict] = {}
+
+
+async def fake_slots(event_type_id, days=7, tz="America/Los_Angeles"):
+    return ["2026-12-08T17:00:00.000Z", "2026-12-08T18:00:00.000Z", "2026-12-09T16:00:00.000Z"]
+
+
+async def fake_book(event_type_id, start, name, email, tz, idem, notes=""):
+    uid = "bk_" + uuid4().hex[:10]
+    BOOKINGS[uid] = {"uid": uid, "status": "accepted", "start": start, "attendees": [{"email": email, "name": name}]}
+    return {"uid": uid, "status": "accepted", "start": start}
+
+
+async def fake_get_booking(uid):
+    return BOOKINGS.get(uid, {"status": "not_found"})
+
+
+calcom.slots, calcom.book, calcom.get_booking = fake_slots, fake_book, fake_get_booking
 
 # ----------------------------------------------------------------------------- LLM fakes (deterministic, keyed on prompt role)
 

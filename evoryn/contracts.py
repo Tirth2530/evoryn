@@ -68,6 +68,7 @@ EvidenceKind = Literal[
     "test_report",
     "registration",
     "computation",
+    "booking_confirmed",
 ]
 
 

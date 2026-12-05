@@ -37,11 +37,15 @@ async def mission_a():
          "criteria": [{"type": "number", "path": "band.typical_usd", "op": "<", "value": 780, "description": "market typical below the quote"}]},
         {"step_id": "s2", "skill": "locus", "goal": "Brake shops near SJSU", "inputs": {"category": "mechanic", "location": "San Jose"},
          "criteria": [{"type": "count", "path": "places", "op": ">=", "value": 2}]},
+        {"step_id": "s4", "skill": "booker", "goal": "Book the earliest brake service slot at the fair price shop", "depends_on": ["s1", "s2"],
+         "inputs": {"business": "Valley Brake & Tire", "service": "front brake pads and rotors", "name": "Tirth", "email": "tirth@example.com"},
+         "external_action": "book an appointment with Valley Brake & Tire"},
         {"step_id": "s3", "skill": "broker", "goal": "Ask the shop to match a fair price", "depends_on": ["s1", "s2"],
          "inputs": {"counterparty": "Midas", "counterparty_email": "service@midas-sj.example", "item": "front brake pads and rotors",
                     "current_usd": 780, "location": "San Jose"}, "external_action": "email service@midas-sj.example"},
     ]))
-    await say("Midas quoted me $780 for front brakes in San Jose. Is that fair? Email them at service@midas-sj.example and push for a fair price.")
+    await say("Midas quoted me $780 for front brakes in San Jose. Is that fair? Email them at service@midas-sj.example and push for a fair price, "
+              "and book me the earliest slot at a fairly priced shop. I'm Tirth, tirth@example.com")
     j = last_job()
     t = types(j["job_id"])
     msgs = [m["kind"] for m in store.messages_since(0) if m["job_id"] == j["job_id"]]
@@ -57,6 +61,13 @@ async def mission_a():
     check("every step carries four separate claims", all({"executed", "provider_confirmed", "outcome_verified", "payment"} <= set(r["claims"]) for r in rows if r["claims"]))
     broker = next(r for r in rows if r["step_id"] == "s3")
     check("email sent != outcome achieved: broker step is awaiting the shop", broker["status"] == "awaiting_external", broker["status"])
+    book = next(r for r in rows if r["step_id"] == "s4")
+    bc = book["claims"]
+    check("COMPLETED OUTCOME: booking accepted per Cal.com readback, outcome verified, paid",
+          book["status"] == "verified" and bc.get("provider_confirmed") and bc.get("outcome_verified") and str(bc.get("payment")).startswith("settled"),
+          f"{book['status']} {bc}")
+    check("booking receipt came from the provider readback, not the agent's output",
+          any(e["type"] == "EVIDENCE_CHECKED" and any("Cal.com booking" in n for n in e["detail"]["notes"]) for e in events(j["job_id"])))
     print("   job:", j["job_id"], j["status"], "| spend:", {k: v for k, v in sp.items() if v})
 
 

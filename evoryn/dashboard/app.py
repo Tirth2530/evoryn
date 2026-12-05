@@ -123,8 +123,12 @@ def job(job_id: str):
               "claims": t["claims"], "agent": (t["result"] or {}).get("skill"), "recovery": (t["result"] or {}).get("recovery"),
               "market": bool((t["result"] or {}).get("market")), "started": t["started"], "finished": t["finished"]}
              for t in store.tasks(job_id)]
+    trace = [{"id": m["id"], "at": m["at"], "from": m["sender"], "to": m["receiver"], "protocol": m["kind"],
+              "detail": {k: v for k, v in m["detail"].items() if k in {"tx", "rail", "amount", "status", "latency", "capability", "hold"}}}
+             for m in store.messages_since(0, 5000) if m["job_id"] == job_id][:300]
     return JSONResponse({"job_id": job_id, "status": j["status"], "user": _short(j["user"]), "outcome": c.get("outcome", "")[:200],
-                         "budget": store.kv_get(f"budget:{job_id}", 0), "tasks": tasks, "payments": pays, "spend": store.job_spend(job_id)})
+                         "budget": store.kv_get(f"budget:{job_id}", 0), "tasks": tasks, "payments": pays, "spend": store.job_spend(job_id),
+                         "trace": trace})
 
 
 @app.get("/api/replay/{job_id}")

@@ -290,18 +290,22 @@ async function inspectJob(id) {
   const d = t => depth[t.step_id] ?? (depth[t.step_id] = t.depends_on.length ? 1 + Math.max(...t.depends_on.map(x => byId[x] ? d(byId[x]) : 0)) : 0);
   j.tasks.forEach(d); const cols = Math.max(0, ...Object.values(depth)) + 1, per = {};
   const W = 348, colW = W / cols, pos = {};
-  j.tasks.forEach(t => { const c = depth[t.step_id]; per[c] = (per[c] || 0) + 1; pos[t.step_id] = { x: c * colW + 6, y: (per[c] - 1) * 64 + 6 }; });
-  const H = Math.max(...Object.values(per)) * 64 + 10;
+  j.tasks.forEach(t => { const c = depth[t.step_id]; per[c] = (per[c] || 0) + 1; pos[t.step_id] = { x: c * colW + 6, y: (per[c] - 1) * 70 + 6 }; });
+  const H = Math.max(...Object.values(per)) * 70 + 10;
   const flag = (on, s) => `<span class="cl ${on === "s" ? "s" : on ? "y" : ""}">${s}</span>`;
   const svgEdges = j.tasks.flatMap(t => t.depends_on.filter(x => pos[x]).map(x => `<path d="M${pos[x].x + colW - 14},${pos[x].y + 26} C${pos[x].x + colW},${pos[x].y + 26} ${pos[t.step_id].x - 8},${pos[t.step_id].y + 26} ${pos[t.step_id].x},${pos[t.step_id].y + 26}" stroke="#2d3454" fill="none"/>`)).join("");
   const boxes = j.tasks.map(t => { const c = t.claims || {}; const p = String(c.payment || "");
-    return `<foreignObject x="${pos[t.step_id].x}" y="${pos[t.step_id].y}" width="${colW - 16}" height="56"><div xmlns="http://www.w3.org/1999/xhtml" style="background:#0d1020;border:1px solid #232a44;border-radius:9px;padding:6px 8px;font-size:10.5px;height:52px;overflow:hidden">
-      <div style="display:flex;gap:6px;align-items:center"><b>${esc(t.agent || t.skill)}</b><span class="st ${t.status}" style="margin-left:auto">${esc(t.status.replace(/_/g, " "))}</span></div>
+    return `<foreignObject x="${pos[t.step_id].x}" y="${pos[t.step_id].y}" width="${colW - 16}" height="64"><div xmlns="http://www.w3.org/1999/xhtml" style="background:#0d1020;border:1px solid #232a44;border-radius:9px;padding:6px 8px;font-size:10.5px;height:60px;overflow:hidden">
+      <div style="display:flex;gap:6px;align-items:center"><b>${esc(t.agent || t.skill)}</b><span class="st ${t.status}" style="margin-left:auto;white-space:nowrap">${esc(t.status.replace(/_/g, " "))}</span></div>
       <div class="claims" style="margin-top:6px">${flag(c.executed, "E")}${flag(c.provider_confirmed, "P")}${flag(c.outcome_verified, "O")}${flag(p.startsWith("settled") ? (p === "settled_onchain" ? true : "s") : false, "$")}${t.recovery ? `<span style="color:var(--amber);margin-left:6px">↻ ${esc(t.recovery.kind)}</span>` : ""}${t.market ? `<span style="color:var(--cyan);margin-left:6px">bid</span>` : ""}</div></div></foreignObject>`; }).join("");
-  const label = s => ({ settled_onchain: '<span class="good">on chain</span>', settled_test: '<span class="money">Stripe test</span>', settled_simulated: '<span class="money">simulated</span>' }[s] || esc(s));
+  const label = s => ({ settled_onchain: '<span class="good">on chain ✓</span>', settled_test: '<span class="money">Stripe test charge</span>', settled_simulated: '<span class="money">simulated</span>',
+    provider_confirmed: '<span class="good">confirmed, awaiting seller ack</span>', settlement_unknown: '<span class="bad">uncertain: reconciling</span>',
+    manual_reconciliation: '<span class="bad">needs a human</span>', disputed: '<span class="bad">disputed</span>', released: 'released, not paid' }[s] || esc(s));
   $("#detail").innerHTML = `<div class="n" style="font-size:14px">${esc(j.outcome)}</div><div style="margin:6px 0 10px"><span class="st ${j.status}">${esc(j.status.replace(/_/g, " "))}</span> <span style="color:var(--mute)">cap ${j.budget} FET · committed ${j.spend.committed || 0}</span></div>
     <div style="color:var(--mute);font-size:10.5px;letter-spacing:.12em">TASK GRAPH · E executed · P provider confirmed · O outcome verified · $ paid</div>
     <svg id="dag" viewBox="0 0 ${W} ${H}" height="${H}">${svgEdges}${boxes}</svg>
+    <div style="color:var(--mute);font-size:10.5px;letter-spacing:.12em;margin-top:10px">MESSAGE TRACE (observed, authenticated by grant)</div>
+    <div style="max-height:180px;overflow:auto">${(j.trace || []).map(m => `<div class="vrow mono" style="font-size:10.5px" title="${esc(JSON.stringify(m.detail))}"><span>${esc(m.from)}</span><span style="color:var(--mute)">→</span><span>${esc(m.to)}</span><span class="${/Payment|Settlement/.test(m.protocol) ? "money" : "flow"}" style="margin-left:auto">${esc(m.protocol)}</span>${m.detail.tx ? `<span style="color:var(--mute)">${esc(String(m.detail.tx).slice(0, 8))}</span>` : ""}</div>`).join("")}</div>
     <div style="color:var(--mute);font-size:10.5px;letter-spacing:.12em;margin-top:10px">MONEY</div>
     ${j.payments.map(p => `<div class="vrow"><span>${esc(p.payee)}</span><span class="mono">${p.amount}</span><span>${label(p.state)}</span><span style="margin-left:auto" class="mono">${p.explorer ? `<a style="color:var(--cyan)" target="_blank" href="${p.explorer}">${esc(p.tx_ref.slice(0, 10))}…</a>` : esc((p.tx_ref || "").slice(0, 12))}</span></div>`).join("") || "<div style='color:var(--mute)'>none</div>"}`;
 }

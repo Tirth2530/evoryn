@@ -626,8 +626,48 @@ LEDGERLY = AgentSpec(
     price_fet=0.3, work=ledgerly_work, real=["Totals recomputed in code"], starter_prompts=["Check this phone bill for overcharges: <paste>"])
 
 
+# =========================================================================== 16. Booker (completed outcomes)
+
+
+async def booker_work(wc: WorkContext) -> WorkOutput:
+    from ..tools import calcom
+
+    p = await params(wc, {"business": "business to book with", "service": "what the appointment is for", "name": "customer's name",
+                          "email": "customer's email for the confirmation", "after": "earliest acceptable time, ISO", "timezone": "IANA timezone"})
+    if not calcom.available():
+        return not_configured("Bookings", "CALCOM_API_KEY and CALCOM_EVENT_TYPE_ID")
+    event = int(config.env("CALCOM_EVENT_TYPE_ID"))
+    target = f"booking:{event}"
+    if not approved(wc.job_id, target):
+        return needs_approval(target, "book an appointment")
+    if not p.get("email") or not p.get("name"):
+        return WorkOutput(status=V.BLOCKED.value, summary="I need the name and email the booking should be under.")
+    tz = p.get("timezone") or "America/Los_Angeles"
+    open_slots = await calcom.slots(event, tz=tz)
+    after = str(p.get("after") or "")
+    chosen = next((x for x in open_slots if not after or x >= after), None)
+    if not chosen:
+        return WorkOutput(status=V.AWAITING_EXTERNAL.value, summary="No open slots in the next 7 days; I'll keep watching.", data={"slots": []})
+    b = await external_once(wc.idem, f"book:{event}", lambda: calcom.book(event, chosen, p["name"], p["email"], tz, wc.idem,
+                                                                        notes=f"{p.get('service') or wc.task.goal} (booked by EVORYN)"),
+                            guard=lambda: approved(wc.job_id, target) and not store.kv_get(f"cancel:{wc.job_id}"))
+    return WorkOutput(summary=f"Booked {p.get('service') or 'the appointment'} with {p.get('business') or 'the business'} for {b.get('start') or chosen} "
+                              f"(Cal.com {b.get('uid')}, status {b.get('status')}).",
+                      data={"uid": b.get("uid"), "start": b.get("start") or chosen, "status": b.get("status"), "options_seen": len(open_slots)},
+                      evidence=[Evidence(kind="booking_confirmed", ref=str(b.get("uid")), detail={"event_type": event, "start": chosen})])
+
+
+BOOKER = AgentSpec(
+    skill="booker", name="EVORYN Booker", tagline="Turns 'find me a time' into a confirmed booking.",
+    description="Finds real availability and books the appointment through the business's scheduling system (Cal.com). "
+                "Done means the provider itself reports the booking as accepted; the Verifier re-reads it from Cal.com.",
+    capabilities=["Real availability lookup", "Confirmed bookings", "Provider readback of the booking"], tools=["Cal.com API v2"],
+    price_fet=0.5, work=booker_work, real=["Cal.com booking with independent readback (demo business account)"],
+    starter_prompts=["Book me the earliest brake inspection slot this week"])
+
+
 SPECIALISTS: list[AgentSpec] = [SENTINEL, BREACHWATCH, VOYAGER, CHRONOS, COURIER, CALLER, LEXICON, SCHOLAR, SHIELD,
-                                MARKET, PRICESCOUT, LOCUS, BROKER, ADVOCATE, LEDGERLY]
+                                MARKET, PRICESCOUT, LOCUS, BROKER, ADVOCATE, LEDGERLY, BOOKER]
 
 
 # --------------------------------------------------------------------------- market capabilities and evidence requirements
@@ -642,7 +682,7 @@ TAGS = {
     "courier": ["messaging"], "caller": ["calling", "messaging"], "lexicon": ["documents", "extraction"],
     "scholar": ["research"], "shield": ["insurance"], "market": ["shopping", "research", "pricing"],
     "pricescout": ["pricing", "research"], "locus": ["local"], "broker": ["negotiation"], "advocate": ["disputes", "legal"],
-    "ledgerly": ["bills", "extraction"],
+    "ledgerly": ["bills", "extraction"], "booker": ["booking", "scheduling"],
 }
 CRITERIA = {
     "sentinel": [_ev("sandbox_action", ["simulated"], d="session revocation read back (sandbox)"),
@@ -662,9 +702,11 @@ CRITERIA = {
     "locus": [{"type": "count", "path": "places", "op": ">=", "value": 1, "description": "real places found"}, _ev("osm_place", d="map objects fetched")],
     "broker": [{"type": "field", "path": "strategy.target", "description": "data backed target price"}],
     "advocate": [_ev("document", d="letter saved"), {"type": "count", "path": "citations", "op": ">=", "value": 1, "description": "letter cites sources"}],
+    "booker": [{"type": "receipt", "kind": "booking_confirmed", "path": "status", "value": "accepted",
+                "description": "Cal.com itself reports the booking as accepted"}],
     "ledgerly": [_ev("computation", d="totals recomputed"), {"type": "count", "path": "items", "op": ">=", "value": 1, "description": "line items parsed"}],
 }
-REQUIRES_PROVIDER = {"courier", "caller"}  # their work IS the external action
+REQUIRES_PROVIDER = {"courier", "caller", "booker"}  # their work IS the external action
 for _s in SPECIALISTS:
     _s.capability_tags = TAGS.get(_s.skill, [])
     _s.criteria = CRITERIA.get(_s.skill, [])

@@ -245,7 +245,7 @@ TREASURER = AgentSpec(
 # =========================================================================== Verifier
 
 PROVIDER_KINDS = {"email_sent", "email_found", "sms_sent", "call_completed", "web_citation", "osm_place", "breach_api",
-                  "transaction", "registration"}
+                  "transaction", "registration", "booking_confirmed"}
 LOCAL_KINDS = {"document", "computation", "calendar_ics", "test_report"}
 
 
@@ -514,6 +514,11 @@ async def guardian_work(wc: WorkContext) -> WorkOutput:
         else:
             clean.add(t)
     targets = clean
+    # operator configured providers (not invented by the planner or a document) are approvable destinations
+    if any((st.get("skill") or "") == "booker" or st.get("capability") in {"booking", "scheduling"} for st in c.get("plan", [])):
+        ev = config.env("CALCOM_EVENT_TYPE_ID")
+        if ev:
+            targets.add(f"booking:{ev}")
     budget = float(c.get("budget_fet", 0))
     if total > budget:
         issues.append(f"estimated crew cost {total:.2f} FET is above budget {budget:g} FET; raising budget suggestion")

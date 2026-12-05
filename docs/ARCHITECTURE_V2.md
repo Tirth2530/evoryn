@@ -101,3 +101,39 @@ Three.js scene driven only by backend events: workforce, economy, evolution view
 | A2 | A due commitment produces a consent request, not an action | test_memory |
 | D1-3 | Missions A, B, C pass end to end offline | demos/missions.py |
 | M1 | Dashboard refuses requests without the token and binds to 127.0.0.1 by default | test_dashboard |
+
+
+## 4. v3 hardening (independent audit response)
+
+| Audit item | Fix | Regression tests |
+|---|---|---|
+| P0.1 unauthenticated work requests, shared credentials | `evoryn/grants.py` signed single use grants verified in every TaskRequest handler; replies accepted only from the expected sender; SettlementDue/CommitPayment only from the Treasurer; operator credentials only for `EVORYN_OWNER_ADDRESS` | test_p0 P0.1 (11) |
+| P0.2 ambiguous payments | `evoryn/treasury.py` state machine with `settlement_unknown` and reconciliation, `KnownNoTransfer` as the only fallback trigger, `evoryn/money.py` Decimal/atto, hold term checks, CompletePayment sender+tx checks | test_p0 P0.2 (10) |
+| P0.3 self reported outcomes | `requires_provider` + `payment_decision`, `receipt` criteria over provider readbacks, claim term support on citations, receipt reuse ban, SMS delivered only | test_p0 P0.3 (9) |
+| P0.4 racy side effects, unstable IDs | atomic `effects` table claims, `email_message_id` (SHA-256), consent guard per effect | test_p0 P0.4 (4) |
+| P0.5 graph semantics | `validate_plan`, dependents of unverified prerequisites blocked | test_p0 P0.5 (5) |
+| P0.6 sandbox filesystem | mount namespace with tmpfs over home/repo/data/tmp, validated forced backend, bounded output, rlimits | test_p0 P0.6 (6) |
+| P1.1 outcome beyond email | Booker (Cal.com) with provider readback receipt criterion; Mission A asserts the completed outcome | missions A |
+| P1.2 unseen Genesis tasks | `benchmarks/genesis_eval.py`: 10 tasks, 3 archetypes, code oracles, plain LLM baseline | needs key |
+| P1.3 market vs baselines | `benchmarks/market_benchmark.py` | docs/BENCHMARK_MARKET.md |
+| P1.5 traceable 3D | job inspector message trace (sender, receiver, protocol, tx), payment states incl. uncertain | screenshot |
+
+```mermaid
+flowchart TB
+  subgraph ASI[ASI:One]
+    U[User]
+  end
+  U -- ACP chat + cards --> CORE[EVORYN core]
+  CORE -- root grant on approval --> G{{grants: user, job, skill, hirer, targets, cap, exp}}
+  CORE -- TaskRequest + child grant --> SP[Specialists]
+  SP -- narrower grant --> SUB[Subcontractors]
+  SP -- evidence --> VER[Verifier: provider readback, claim support, receipt binding]
+  VER --> OJ[Outcome Judge: receipt / evidence / field criteria]
+  OJ -- pay | hold | release --> TR[Treasurer]
+  TR -- RequestPayment / CommitPayment / CompletePayment --> SP
+  TR --> RAILS[(FET testnet | Stripe test | labeled sim)]
+  TR -- uncertain --> REC[Reconciler]
+  CORE --> RT[(Durable runtime: tasks, effects, payments, events)]
+  CORE -- gap / failure --> GEN[Genesis: tournament, oracle or examiner tests, isolated sandbox]
+  GEN --> NEW[New or evolved agent, same identity]
+```

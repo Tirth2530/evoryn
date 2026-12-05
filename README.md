@@ -16,7 +16,7 @@ Real problems don't arrive one task at a time. A stolen phone means security, tr
 | Layer | What it does |
 |---|---|
 | **EVORYN core** | ASI:One front door. Contracts, consent cards, durable job graph, recovery, receipts, memory, commitments |
-| **15 specialists** | Sentinel, Breachwatch, Voyager, Chronos, Courier, Caller, Lexicon, Scholar, Shield, Market, Price Scout, Locus, Broker, Advocate, Ledgerly. Each has real tools, market tags, a price policy and evidence requirements checked on every task |
+| **16 specialists** | Sentinel, Breachwatch, Voyager, Chronos, Courier, Caller, Lexicon, Scholar, Shield, Market, Price Scout, Locus, Broker, Advocate, Ledgerly, Booker (Cal.com: provider confirmed bookings). Each has real tools, market tags, a price policy and evidence requirements checked on every task |
 | **Treasurer** | Atomic budget reserves (job cap + user's monthly limit). The only **buyer** in AgentPaymentProtocol |
 | **Verifier** | Re-checks every piece of evidence against its source. Each item ends confirmed / unconfirmed / failed / simulated. Fails closed |
 | **Outcome Judge** | Deterministic evaluation of acceptance criteria (evidence counts, fields, numbers, lists, text) |
@@ -78,19 +78,34 @@ Publishing to Agentverse is **off** until you set `EVORYN_PUBLISH=true` with `AG
 ## Tests and demo missions
 
 ```bash
+python tests/test_p0.py           # 45 audit regression checks: grants, payments, proofs, idempotency, graphs, isolation
 python tests/test_v2.py           # 42 acceptance checks: runtime, verification, market, payments, Genesis, memory, dashboard
 python tests/test_adversarial.py  # 30 checks: sandbox escapes, injection, consent, budget, card schemas
 python demos/missions.py          # Missions A, B, C + assistant, end to end with a simulated ASI:One user
 ```
 
+Benchmarks: `python benchmarks/market_benchmark.py` (selection policy vs fixed, cheapest and highest reputation) and `python benchmarks/genesis_eval.py` (10 cold start tasks with code oracles vs a plain LLM; needs a key).
+
 Missions run the real agents, messages, market, Treasurer, Payment Protocol, Verifier, Outcome Judge, Genesis sandbox and durable runtime; only the LLM and outside providers are deterministic fakes.
 
-* **A. Cross agent execution:** a market with several bidders, Broker subcontracting Price Scout and Courier, the approved email sent exactly once, RequestPayment/CommitPayment exchanged, the budget held, and the negotiation left *awaiting the shop* rather than "done".
+* **A. Cross agent execution with a completed outcome:** a market with several bidders, Broker subcontracting Price Scout and Courier (negotiation left *awaiting the shop*), and Booker booking the slot, which counts only because Cal.com's own readback says `accepted`. RequestPayment/CommitPayment exchanged, budget held.
 * **B. Unknown capability:** the general parser can't read a new policy format, so Genesis picks the transform archetype, runs a tournament (candidate scores 0/6 vs 6/6 hidden), launches the winner under namespace isolation, and EVORYN hires it. The next job reuses it instead of rebuilding.
 * **C. Adversarial:** a specialist fabricates its sources. The Verifier marks them failed, the agent isn't paid, its reputation drops, and the market re-bids without it. Then the Genesis agent meets a new layout and fails the Outcome Judge. Genesis evolves v2 against the failing case, and v2 is promoted only because it beats v1 on the expanded suite (same identity), so the rerun verifies.
 * **Assistant:** consent based memory, isolation between users, and a commitment that asks for consent when it fires.
 
 Acceptance criteria and the gap analysis that drove v2: [docs/ARCHITECTURE_V2.md](docs/ARCHITECTURE_V2.md). Agent addresses: `python agents_table.py`.
+
+## Security model (after the independent audit)
+
+* **Signed task grants on every hop.** Every TaskRequest carries an HMAC signed grant bound to user, job, skill, hirer, allowed destinations, spending cap and expiry. Grants are single use and can only narrow when an agent subcontracts. A public Agentverse address can't be driven by someone who just knows it.
+* **Operator credentials stay with the operator.** The connected Gmail/Twilio accounts act only for `EVORYN_OWNER_ADDRESS`; other users get "connect your own account".
+* **Payments never guess.** `submitting → submitted(tx) → provider_confirmed → settled`, with `settlement_unknown` reconciled from the saved attempt (Stripe replays the same idempotency key; FET re-reads the chain). No rail switch unless the rail proves nothing was sent. Integer atto units and Decimal math. CompletePayment only from the registered payee for the recorded tx.
+* **Proof obligations.** Action steps (email, SMS, call, booking) are paid only with provider confirmation. Receipt criteria read values from provider readbacks, not agent output. A cited page must contain the claimed figures. One receipt can't prove two jobs. SMS counts only when delivered.
+* **Exactly once, for real.** Atomic database claims for every side effect, SHA-256 Message-IDs stable across restarts, consent re-checked right before each effect.
+* **Strict graphs.** Dangling dependencies and cycles are refused; dependents of a failed step are blocked.
+* **Private sandbox.** Generated code runs with no network, in new user/pid/mount namespaces with home, repo, data and tmp hidden behind empty tmpfs (or Docker/sandbox-exec), bounded CPU/memory/output.
+
+See [docs/INTEGRATIONS.md](docs/INTEGRATIONS.md) for what is real vs provider test vs simulated, [docs/RUNBOOK.md](docs/RUNBOOK.md), [docs/TEST_LOG.md](docs/TEST_LOG.md), [docs/PROOF_LEDGER.md](docs/PROOF_LEDGER.md), [docs/BENCHMARK_MARKET.md](docs/BENCHMARK_MARKET.md).
 
 ## Honesty rules (enforced in code)
 
