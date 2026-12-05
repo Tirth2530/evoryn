@@ -182,7 +182,33 @@ def background_tasks(agents) -> list[asyncio.Task]:
             asyncio.create_task(_agentverse_refresh(agents))]
 
 
+def _exit_cleanly_on_ctrl_c():
+    """Ctrl+C: let the agents tell Agentverse they're going offline, then exit for sure. uagents' own shutdown can
+    hang on Python 3.15 (a recursive task cancel), which used to swallow every later Ctrl+C."""
+    import signal
+    import threading
+
+    prev = signal.getsignal(signal.SIGINT)
+    stopping = {"on": False}
+
+    def on_int(sig, frame):
+        if stopping["on"]:
+            os._exit(0)  # second Ctrl+C: leave now
+        stopping["on"] = True
+        print("\n  Stopping EVORYN: telling Agentverse the agents are going offline (Ctrl+C again to quit now)...", flush=True)
+        t = threading.Timer(float(config.env("EVORYN_SHUTDOWN_S", "8")), lambda: os._exit(0))
+        t.daemon = True
+        t.start()
+        if callable(prev):
+            prev(sig, frame)
+        else:
+            raise KeyboardInterrupt
+
+    signal.signal(signal.SIGINT, on_int)
+
+
 async def main():
+    _exit_cleanly_on_ctrl_c()
     probs = config.production_problems()
     blocking = config.blocking_problems()
     if blocking and config.flag("EVORYN_PUBLISH", False):
