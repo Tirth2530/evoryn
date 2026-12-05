@@ -112,6 +112,7 @@ class Claims(BaseModel):
     outcome_verified: bool = False    # the step's machine checkable criteria evaluated true
     payment: str = PaymentState.NONE.value
     simulated: bool = False           # at least part of the evidence is sandbox
+    target_outcome: bool = False      # the user's actual goal for this step is reached (not just the service performed)
     notes: list[str] = Field(default_factory=list)
 
 

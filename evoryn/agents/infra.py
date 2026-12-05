@@ -134,7 +134,8 @@ class TreasurerAgent(EvoAgent):
                 raise RuntimeError(f"broadcast outcome unknown: {e}") from e
             on_submitted(tx.tx_hash)
             await asyncio.to_thread(tx.wait_to_complete, 90)
-            ok, note = await chain.verify_transfer(tx.tx_hash, recipient, rec.amount_fet)
+            ok, note = await chain.verify_transfer(tx.tx_hash, recipient, rec.amount_fet, sender=str(self.wallet.address()),
+                                                   memo_contains=rec.task_id)
             return {"tx": tx.tx_hash, "verified": ok, "note": note}
 
         async def stripe(on_submitted):
@@ -269,6 +270,36 @@ async def _fetch_ok(url: str) -> tuple[str, str]:
     return st, note
 
 
+def _positions(text: str, term: str) -> list[int]:
+    t = re.escape(term.lower())
+    pat = rf"(?<![\d.]){t}(?![\d])" if re.fullmatch(r"[\d.]+", term) else rf"\b{t}\b"
+    return [m.start() for m in re.finditer(pat, text)]
+
+
+def supports(text: str, terms: list[str], window: int = 400) -> bool:
+    """A source supports a claim only if ALL of the claim's terms occur together (within `window` characters).
+    Numbers match as whole numbers (480 never matches 1480 or 4805)."""
+    low = (text or "").lower()
+    pos = [_positions(low, t) for t in terms]
+    if any(not p for p in pos):
+        return False
+    for anchor in pos[0]:
+        if all(any(abs(q - anchor) <= window for q in p) for p in pos[1:]):
+            return True
+    return False
+
+
+def _same_instant(a, b) -> bool:
+    from datetime import datetime
+
+    try:
+        pa = datetime.fromisoformat(str(a).replace("Z", "+00:00"))
+        pb = datetime.fromisoformat(str(b).replace("Z", "+00:00"))
+        return abs((pa - pb).total_seconds()) < 60
+    except Exception:
+        return False
+
+
 def sms_state(status: str | None) -> str:
     """queued/sent only mean Twilio accepted it; only 'delivered' (or 'received') confirms delivery."""
     if status in {"delivered", "received", "read"}:
@@ -281,8 +312,84 @@ def sms_state(status: str | None) -> str:
 RECEIPT_KINDS = {"email_sent", "email_found", "sms_sent", "call_completed", "transaction", "booking_confirmed"}
 
 
+async def _recompute(spec: dict | None) -> tuple[str, str]:
+    """Re-derive a computation from its inputs. An agent saying 'I computed it' proves nothing."""
+    from .. import money
+
+    if not spec:
+        return C.UNCONFIRMED.value, "nothing to recompute (computation recorded without inputs)"
+    op = spec.get("op")
+    try:
+        if op == "sum":
+            got = money.add(*spec.get("values", []))
+            return ((C.CONFIRMED.value, f"recomputed sum = {got}") if money.eq(got, spec.get("result")) else
+                    (C.FAILED.value, f"recomputed sum {got} != claimed {spec.get('result')}"))
+        if op == "pct":
+            q, t = float(spec["quoted"]), float(spec["typical"])
+            got = round((q - t) / t * 100)
+            return ((C.CONFIRMED.value, f"recomputed {got}%") if got == spec.get("result") else (C.FAILED.value, f"recomputed {got}% != {spec.get('result')}"))
+        if op == "genesis_run":
+            from ..genesis.sandbox_run import compare, run_code
+
+            text = doc_tools.blob_get(spec.get("input", ""))
+            folder = config.GENERATED_DIR / spec.get("skill", "")
+            hv = folder / f"handler_v{spec.get('version')}.py"
+            code_path = hv if hv.exists() else folder / "handler.py"
+            if text is None or not code_path.exists():
+                return C.UNCONFIRMED.value, "inputs or code version not available to rerun"
+            r = (await asyncio.to_thread(run_code, code_path.read_text(), [{"text": text.decode(errors="replace")}]))[0]
+            if not r.get("ok"):
+                return C.FAILED.value, f"rerun crashed: {r.get('error')}"
+            ok, diffs = compare({k: v for k, v in (spec.get("output") or {}).items()}, r["result"])
+            return (C.CONFIRMED.value, "re-ran the generated code in the sandbox: same output") if ok else (C.FAILED.value, "rerun differs: " + "; ".join(diffs[:2]))
+    except Exception as ex:
+        return C.UNCONFIRMED.value, f"could not recompute: {ex}"
+    return C.UNCONFIRMED.value, f"unknown recompute op {op!r}"
+
+
+async def _rerun_tests(skill: str, d: dict) -> tuple[str, str]:
+    """The Verifier runs the agent's test suite itself (trusted executor) instead of reading a 'passed' flag."""
+    import json as _j
+
+    folder = config.GENERATED_DIR / skill
+    man = folder / "manifest.json"
+    if not man.exists():
+        return C.UNCONFIRMED.value, "no test suite available to re-run"
+    m = _j.loads(man.read_text())
+    arch = m.get("archetype", "transform")
+    if arch in {"composite", "monitor"}:
+        from ..genesis.forge import validate_monitor, validate_workflow
+
+        probs = validate_workflow(m.get("workflow") or {}) if arch == "composite" else validate_monitor(m.get("monitor") or {})
+        return (C.CONFIRMED.value, f"re-validated {arch} design") if not probs else (C.FAILED.value, "; ".join(probs[:2]))
+    tests = folder / "tests.json"
+    if not tests.exists() or not (folder / "handler.py").exists():
+        return C.UNCONFIRMED.value, "suite or code missing"
+    from ..genesis.forge import PASS_RATIO, score
+
+    hidden = _j.loads(tests.read_text()).get("hidden", [])
+    s = await asyncio.to_thread(score, (folder / "handler.py").read_text(), hidden)
+    ok = s["ratio"] >= PASS_RATIO
+    return (C.CONFIRMED.value if ok else C.FAILED.value), f"Verifier re-ran the hidden suite: {s['passed']}/{s['total']}"
+
+
+async def _check_email_found(ref: str, job_id: str) -> tuple[str, str]:
+    from .common import owner_ok
+
+    if not ref:
+        return C.FAILED.value, "no message id"
+    if not config.capabilities().get("email_read") or not owner_ok(job_id):
+        return C.UNCONFIRMED.value, "no authorized mailbox to read the message back from"
+    from ..tools import email_tools
+
+    m = await email_tools.find_message(ref)
+    if not m:
+        return C.FAILED.value, "no such message in the owner's mailbox"
+    return C.CONFIRMED.value, f"message read back from the owner's mailbox ({str(m.get('subject', ''))[:60]})"
+
+
 async def _check(e: dict, job_id: str = "") -> tuple[str, str]:
-    state, note = await _check_one(e)
+    state, note = await _check_one(e, job_id)
     if state == C.CONFIRMED.value and e.get("kind") in RECEIPT_KINDS and job_id:
         other = store.evidence_bind(f"{e.get('kind')}:{e.get('ref')}", job_id)
         if other:  # one provider receipt can't prove two different jobs
@@ -290,7 +397,7 @@ async def _check(e: dict, job_id: str = "") -> tuple[str, str]:
     return state, note
 
 
-async def _check_one(e: dict) -> tuple[str, str]:
+async def _check_one(e: dict, job_id: str = "") -> tuple[str, str]:
     """Return (EvidenceCheck, note). Fail closed: anything we can't independently read back is UNCONFIRMED."""
     kind, ref, d = e.get("kind"), str(e.get("ref", "")), e.get("detail", {}) or {}
     caps = config.capabilities()
@@ -315,7 +422,7 @@ async def _check_one(e: dict) -> tuple[str, str]:
                 return C.UNCONFIRMED.value, "accepted by SMTP but not visible in Sent folder yet"
             return C.UNCONFIRMED.value, "accepted by SMTP; no IMAP readback configured"
         if kind == "email_found":
-            return (C.CONFIRMED.value, "message located in the user's inbox") if ref else (C.FAILED.value, "no message id")
+            return await _check_email_found(ref, job_id)
         if kind == "sms_sent":
             from ..tools import twilio_tools
 
@@ -327,11 +434,25 @@ async def _check_one(e: dict) -> tuple[str, str]:
             from ..tools import calcom
 
             b = await calcom.get_booking(ref)
+            if not b:
+                return C.FAILED.value, "Cal.com has no such booking"
+            ev_id = b.get("eventTypeId") or (b.get("eventType") or {}).get("id")
+            emails = [str(a.get("email", "")).lower() for a in b.get("attendees") or []]
             e.setdefault("detail", {})["observed"] = {"status": b.get("status"), "start": b.get("start"), "uid": b.get("uid"),
-                                                      "attendee": (b.get("attendees") or [{}])[0].get("email")}
-            if b.get("status") in {"accepted", "ACCEPTED"}:
-                return C.CONFIRMED.value, f"Cal.com booking {b.get('uid')} accepted for {b.get('start')}"
-            if b.get("status") in {"cancelled", "rejected", "CANCELLED", "REJECTED"}:
+                                                      "event_type": ev_id, "attendees": emails}
+            configured = config.env("CALCOM_EVENT_TYPE_ID")
+            problems = []
+            if str(ev_id) != str(configured) or str(ev_id) != str(d.get("event_type")):
+                problems.append(f"event type {ev_id} is not the configured provider event {configured}")
+            if str(d.get("attendee", "")).lower() not in emails:
+                problems.append("attendee does not match the person it was booked for")
+            if not _same_instant(b.get("start"), d.get("start")):
+                problems.append(f"start {b.get('start')} differs from the agreed slot {d.get('start')}")
+            if problems:
+                return C.FAILED.value, "; ".join(problems)
+            if str(b.get("status", "")).lower() == "accepted":
+                return C.CONFIRMED.value, f"Cal.com booking {b.get('uid')} accepted for {b.get('start')} on the configured event"
+            if str(b.get("status", "")).lower() in {"cancelled", "rejected"}:
                 return C.FAILED.value, f"Cal.com booking {b.get('status')}"
             return C.UNCONFIRMED.value, f"Cal.com booking status {b.get('status')}"
         if kind == "call_completed":
@@ -343,15 +464,17 @@ async def _check_one(e: dict) -> tuple[str, str]:
         if kind == "web_citation":
             if not ref.startswith("http"):
                 return C.FAILED.value, "not a URL"
+            claims = d.get("claims") or ([d["claim_terms"]] if d.get("claim_terms") else [])
+            claims = [[str(t) for t in c if str(t).strip()] for c in claims if c]
+            if not claims:
+                return C.UNCONFIRMED.value, "no claim attached: a page that loads is not support for anything"
             state, note, text = await _fetch_page(ref)
-            terms = [str(t) for t in (d.get("claim_terms") or []) if str(t).strip()]
-            if state != C.CONFIRMED.value or not terms:
-                return state, note + ("" if terms else "; reachability only (no claim terms to check)")
-            low = text.lower()
-            hit = [t for t in terms if t.lower() in low]
-            if hit:
-                return C.CONFIRMED.value, f"page supports the claim (mentions {', '.join(hit[:3])})"
-            return C.UNCONFIRMED.value, f"page loads but doesn't mention {', '.join(terms[:3])}"
+            if state != C.CONFIRMED.value:
+                return state, note
+            for c in claims:
+                if supports(text, c):
+                    return C.CONFIRMED.value, f"page states the claim ({', '.join(c[:4])} together)"
+            return C.UNCONFIRMED.value, f"page loads but does not state any attached claim together ({claims[0][:4]})"
         if kind == "osm_place":
             if "openstreetmap.org/" not in ref:
                 return C.FAILED.value, "not an OpenStreetMap object"
@@ -373,7 +496,9 @@ async def _check_one(e: dict) -> tuple[str, str]:
                 return (C.CONFIRMED.value if ok else C.FAILED.value), "TEST MODE " + note
             if ref.startswith("SIM-"):
                 return C.SIMULATED.value, "simulated settlement is never counted as verified"
-            ok, note = await chain.verify_transfer(ref, d.get("to", ""), float(d.get("amount", 0)))
+            tr = store.agent("treasurer") or {}
+            ok, note = await chain.verify_transfer(ref, d.get("to", ""), d.get("amount", 0), sender=tr.get("manifest", {}).get("wallet"),
+                                                   memo_contains=d.get("hold") or None)
             return (C.CONFIRMED.value if ok else C.FAILED.value), note
         if kind == "registration":
             a = store.agent(ref)
@@ -383,17 +508,26 @@ async def _check_one(e: dict) -> tuple[str, str]:
                 return C.CONFIRMED.value, "Agentverse API confirmed registration"
             return C.UNCONFIRMED.value, "running locally; Agentverse registration not confirmed"
         if kind == "document":
+            import hashlib as _h
+
             p = Path(ref)
             if p.suffix and p.exists():
-                return C.CONFIRMED.value, "local artifact present"
-            return (C.CONFIRMED.value, "content hash recorded") if re.fullmatch(r"[0-9a-f]{16,64}", ref) else (C.FAILED.value, "artifact missing")
+                want = d.get("sha256")
+                if want and _h.sha256(p.read_bytes()).hexdigest() != want:
+                    return C.FAILED.value, "artifact content changed since it was recorded"
+                return C.CONFIRMED.value, "artifact present" + (" and hash matches" if want else " (existence only)")
+            blob = doc_tools.blob_get(ref)
+            if blob is None:
+                return C.UNCONFIRMED.value, "content hash with no stored content to re-hash"
+            ok = _h.sha256(blob).hexdigest().startswith(ref)
+            return (C.CONFIRMED.value, "stored content re-hashed and matches") if ok else (C.FAILED.value, "stored content hash mismatch")
         if kind == "calendar_ics":
             ok = Path(ref).exists() and "BEGIN:VCALENDAR" in Path(ref).read_text()
             return (C.CONFIRMED.value, "valid ICS file") if ok else (C.FAILED.value, "ICS missing or invalid")
         if kind == "computation":
-            return C.CONFIRMED.value, "deterministic computation recorded"
+            return await _recompute(d.get("recompute"))
         if kind == "test_report":
-            return (C.CONFIRMED.value if d.get("passed") else C.FAILED.value), f"hidden tests {d.get('hidden_passed')}/{d.get('hidden_total')}"
+            return await _rerun_tests(ref, d)
     except Exception as ex:
         return C.UNCONFIRMED.value, f"check errored: {type(ex).__name__}: {str(ex)[:120]}"
     return C.FAILED.value, f"unknown evidence kind {kind}"

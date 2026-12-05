@@ -67,6 +67,27 @@ Return JSON: {"type":"task","outcome":str,"success_criteria":[{"description":str
 "plan":[{"step_id":"s1","skill":str|null,"capability":str|null,"goal":str,"inputs":{},"depends_on":[],"external_action":str|null,"criteria":[]}]}"""
 
 
+def summarize_money(rows: list[dict]) -> dict:
+    """Mutually exclusive money buckets. Simulated credits and Stripe test charges are never 'paid'."""
+    out = {"real_fet_paid": 0.0, "paid_count": 0, "stripe_test_charges": 0.0, "simulated_credits": 0.0, "pending_or_uncertain": 0.0,
+           "released_unpaid": 0.0}
+    for r in rows:
+        st = str((r.get("claims") or {}).get("payment", ""))
+        amt = float(r.get("amount", r.get("price", 0)) or 0)
+        if st == "settled_onchain":
+            out["real_fet_paid"] += amt
+            out["paid_count"] += 1
+        elif st == "settled_test":
+            out["stripe_test_charges"] += amt
+        elif st == "settled_simulated":
+            out["simulated_credits"] += amt
+        elif st in {"provider_confirmed", "settlement_unknown", "manual_reconciliation", "held_awaiting_provider", "submitted", "submitting"}:
+            out["pending_or_uncertain"] += amt
+        elif st == "released":
+            out["released_unpaid"] += amt
+    return {k: (round(v, 6) if isinstance(v, float) else v) for k, v in out.items()}
+
+
 def catalog() -> list[dict]:
     out = []
     for a in store.agents():
@@ -135,6 +156,18 @@ class EvorynCore(EvoAgent):
                 ctx.logger.error(traceback.format_exc())
 
     @staticmethod
+    def _allow(sender: str) -> bool:
+        """Per sender rate limit on new requests (each costs model calls). The operator is not limited."""
+        if sender == config.env("EVORYN_OWNER_ADDRESS"):
+            return True
+        key = f"rate:{sender}:{int(time.time() // 3600)}"
+        n = int(store.kv_get(key, 0) or 0)
+        if n >= int(config.env("EVORYN_RATE_PER_HOUR", "20")):
+            return False
+        store.kv_set(key, n + 1)
+        return True
+
+    @staticmethod
     async def _noop_work(wc: WorkContext) -> WorkOutput:
         return WorkOutput(summary="EVORYN is hired through chat.")
 
@@ -197,6 +230,9 @@ class EvorynCore(EvoAgent):
             return await self._status(ctx, sender, sess.get("job_id"))
         if sess.get("stage") == "details" and sess.get("job_id"):
             return await self._details_from_text(ctx, sender, text, sess)
+        if not self._allow(sender):
+            await ctx.send(sender, text_msg("You've hit the request limit for this hour. Try again a little later."))
+            return
         intent = memory.detect(text)
         if intent:
             return await self._memory(ctx, sender, intent, text, sess)
@@ -489,7 +525,11 @@ class EvorynCore(EvoAgent):
             icon = {"verified": "✅", "awaiting_external": "⏳", "blocked": "⛔", "rejected": "❌", "unverified": "❔",
                     "failed": "⚠️", "cancelled": "⏹", "needs_reconciliation": "🔁"}.get(row["status"], "•")
             cl = row.get("claims") or {}
-            tag = f" · {cl.get('payment', 'none').replace('_', ' ')}" + (f" {row['price']:g} FET" if row.get("price") else "")
+            pay = str(cl.get("payment", "none"))
+            tag = {"settled_onchain": f" · paid {row.get('amount', 0):g} FET on chain", "settled_test": f" · Stripe test charge {row.get('amount', 0):g}",
+                   "settled_simulated": f" · simulated credit {row.get('amount', 0):g} (no money moved)"}.get(pay, f" · {pay.replace('_', ' ')}")
+            if cl.get("outcome_verified") and not cl.get("target_outcome"):
+                tag += " · service done, your goal still waiting on others"
             await ctx.send(sender, text_msg(f"{icon} **{row.get('name', step.get('skill'))}**: {row['summary'][:600]}{tag}"))
 
         done = await runner.run(step_fn, on_done, cancelled=lambda: bool(store.kv_get(f"cancel:{job_id}")))
@@ -528,7 +568,7 @@ class EvorynCore(EvoAgent):
         a = store.agent(res.skill) or {}
         data = loads(res.data_json, {}) or {}
         return {"step": step["step_id"], "task_id": res.task_id, "skill": res.skill, "name": (a.get("name") or res.skill).replace("EVORYN ", ""),
-                "status": res.status, "summary": res.summary, "price": res.price_fet,
+                "status": res.status, "summary": res.summary, "price": res.price_fet, "amount": (data.get("_money") or {}).get("amount", 0),
                 "data": {k: v for k, v in data.items() if not k.startswith("_")}, "evidence": loads(res.evidence_json, []) or [],
                 "claims": data.get("_claims", {}), "outcome": data.get("_outcome", {}), "payment": data.get("_payment", {}),
                 "market": data.get("_market")}
@@ -561,11 +601,13 @@ class EvorynCore(EvoAgent):
         spend = store.job_spend(job_id)
         rails = sorted({p["rail"] for p in store.payments(job_id) if str(p["state"]).startswith("settled")})
         spend["rail"] = ", ".join(rails) or "none"
+        money_view = summarize_money(rows)
         claims_summary = {
             "executed": sum(bool(cl(r).get("executed")) for r in rows),
             "provider_confirmed": sum(bool(cl(r).get("provider_confirmed")) for r in rows),
             "outcome_verified": sum(bool(cl(r).get("outcome_verified")) for r in rows),
-            "paid": sum(str(cl(r).get("payment", "")).startswith("settled") for r in rows), "steps": len(rows)}
+            "target_outcome": sum(bool(cl(r).get("target_outcome")) for r in rows),
+            "paid": money_view["paid_count"], "steps": len(rows), "money": money_view}
         simulated = sorted({f"{r['name']} ({e['kind']})" for r in rows for e in r.get("evidence", []) if e.get("simulated")})
         status = JobStatus.VERIFIED_COMPLETE if rows and not pending and not blocked else (
             JobStatus.PARTIALLY_VERIFIED if verified else (JobStatus.AWAITING_EXTERNAL if pending else JobStatus.BLOCKED))
@@ -585,8 +627,11 @@ class EvorynCore(EvoAgent):
             wrap = f"{len(verified)} verified, {len(pending)} waiting, {len(blocked)} blocked."
         carousel_rows = [{"task_id": r.get("task_id", r["step"]), "name": r["name"], "status": r["status"], "summary": r["summary"],
                           "paid": r.get("price", 0), "proof": ", ".join(f"{e['kind']}:{e.get('check', '?')}" for e in r.get("evidence", [])[:3])} for r in rows]
+        mv = money_view
         claims_line = (f"Executed {claims_summary['executed']}/{len(rows)} · provider confirmed {claims_summary['provider_confirmed']} · "
-                       f"outcome verified {claims_summary['outcome_verified']} · paid {claims_summary['paid']}")
+                       f"service verified {claims_summary['outcome_verified']} · your goal reached {claims_summary['target_outcome']} · "
+                       f"real FET paid {mv['real_fet_paid']:g}" + (f" · Stripe test charges {mv['stripe_test_charges']:g}" if mv['stripe_test_charges'] else "")
+                       + (f" · simulated credits {mv['simulated_credits']:g} (no money moved)" if mv['simulated_credits'] else ""))
         await ctx.send(sender, text_msg(f"**{status.value.replace('_', ' ').title()}.** {wrap}\n\n_{claims_line}_",
                                         cards.outcome_receipt(job_id, c.outcome, verified, pending, blocked, spend, simulated)))
         await ctx.send(sender, text_msg("Tap any agent to see its proof.", cards.crew_carousel(carousel_rows)))

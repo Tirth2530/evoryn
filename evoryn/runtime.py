@@ -162,12 +162,13 @@ async def external_once(idem: str, action: str, fn: Callable[[], Awaitable[dict]
         try:
             result = await fn()
         except Exception as e:
-            store.effect_set(key, "unknown", {"error": f"{type(e).__name__}: {str(e)[:200]}"})
-            raise
-        finally:
-            ev.set()
+            store.effect_set(key, "unknown", {"error": f"{type(e).__name__}: {str(e)[:200]}"})  # durable first ...
             _inflight.pop(key, None)
-        store.effect_set(key, "done", result)
+            ev.set()  # ... then wake waiters
+            raise
+        store.effect_set(key, "done", result)  # durable first ...
+        _inflight.pop(key, None)
+        ev.set()  # ... then wake waiters
         return result
     if key in _inflight:  # same process, someone else is doing it right now
         await _inflight[key].wait()

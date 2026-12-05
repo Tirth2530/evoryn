@@ -75,12 +75,17 @@ python run.py                 # all agents + Mission Control at http://127.0.0.1
 
 Publishing to Agentverse is **off** until you set `EVORYN_PUBLISH=true` with `AGENTVERSE_API_KEY`. Then every agent registers itself as a mailbox agent with its README, badges and protocols. A registration only counts as confirmed when the Agentverse API says so.
 
+## Hero mission
+
+See [docs/HERO_MISSION.md](docs/HERO_MISSION.md): book a brake job this week with a verified Cal.com booking, a confirmation email and an honest provider label.
+
 ## Tests and demo missions
 
 ```bash
 python tests/test_p0.py           # 45 audit regression checks: grants, payments, proofs, idempotency, graphs, isolation
 python tests/test_v2.py           # 42 acceptance checks: runtime, verification, market, payments, Genesis, memory, dashboard
 python tests/test_adversarial.py  # 30 checks: sandbox escapes, injection, consent, budget, card schemas
+python tests/test_v4.py           # 25 checks from the v3 audit: exact transfers, claim support, mailbox readback, direct hire, bookings, money
 python demos/missions.py          # Missions A, B, C + assistant, end to end with a simulated ASI:One user
 ```
 

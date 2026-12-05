@@ -224,8 +224,21 @@ async def p03():
     st, _ = await infra._check({"kind": "web_citation", "ref": "https://ex.com/b", "detail": {"claim_terms": ["300"]}}, job_id="jx")
     ok("page containing the claimed figure -> confirmed", st == "confirmed")
     st, _ = await infra._check({"kind": "computation", "ref": "sum=10"}, job_id="j_first")
+    # fixture: email_found now needs the owner's mailbox to read the message back (v4 #3); v3's version of this
+    # check only passed because any Message-ID was accepted. The assertion below is unchanged.
+    from evoryn import config as _cfg
+    from evoryn.tools import email_tools as _et
+
+    async def _found(mid):
+        return {"message_id": mid, "subject": "receipt"} if mid == "<msg-77>" else None
+
+    _et.find_message, _caps = _found, _cfg.capabilities
+    _cfg.capabilities = lambda: {**_caps(), "email_read": True}
+    for j in ("j_one", "j_two"):
+        store.save_job(j, "agent1qowner", "running", {})
     st2, note = await infra._check({"kind": "email_found", "ref": "<msg-77>"}, job_id="j_one")
     st3, note3 = await infra._check({"kind": "email_found", "ref": "<msg-77>"}, job_id="j_two")
+    _cfg.capabilities = _caps
     ok("the same provider receipt can't prove two jobs", st2 == "confirmed" and st3 == "failed", note3)
     ok("SMS queued is not delivered", infra.sms_state("queued") == "unconfirmed" and infra.sms_state("delivered") == "confirmed")
 

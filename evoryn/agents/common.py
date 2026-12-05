@@ -102,9 +102,26 @@ def claim_terms(text: str, limit: int = 6) -> list[str]:
     return out[:limit]
 
 
+STOP = {"should", "would", "could", "their", "there", "these", "those", "about", "which", "other", "within", "without", "between"}
+
+
+def claims_from(answer: str, limit: int = 6) -> list[list[str]]:
+    """Structured claims: one per sentence, as the set of figures (or, failing that, distinctive words) that a source
+    must state TOGETHER to support it."""
+    out = []
+    for sent in re.split(r"(?<=[.!?;])\s+", answer or ""):
+        terms = claim_terms(sent)
+        if not terms:
+            words = [w.lower() for w in re.findall(r"[A-Za-z][A-Za-z-]{6,}", sent) if w.lower() not in STOP]
+            terms = list(dict.fromkeys(words))[:3] if len(words) >= 2 else []
+        if terms:
+            out.append(terms)
+    return out[:limit]
+
+
 def citations_to_evidence(citations: list[dict], limit: int = 6, answer: str = "") -> list[Evidence]:
-    terms = claim_terms(answer)
-    return [Evidence(kind="web_citation", ref=c["url"], detail={"title": c.get("title", ""), "claim_terms": terms}) for c in citations[:limit]]
+    claims = claims_from(answer)
+    return [Evidence(kind="web_citation", ref=c["url"], detail={"title": c.get("title", ""), "claims": claims}) for c in citations[:limit]]
 
 
 def user_of(job_id: str) -> str:

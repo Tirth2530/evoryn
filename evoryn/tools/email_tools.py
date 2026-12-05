@@ -157,3 +157,27 @@ async def replies_to(message_id: str) -> list[dict]:
             im.logout()
 
     return await asyncio.to_thread(_sync)
+
+
+async def find_message(message_id: str) -> dict | None:
+    """Read a message back from the owner's INBOX by its Message-ID header (independent of whoever cited it)."""
+    def _sync():
+        im = _imap()
+        try:
+            im.select("INBOX", readonly=True)
+            typ, data = im.search(None, f'(HEADER Message-ID "{message_id}")')
+            ids = (data[0] or b"").split()
+            if not ids:
+                return None
+            typ, msg_data = im.fetch(ids[-1], "(RFC822.HEADER)")
+            m = email.message_from_bytes(msg_data[0][1])
+            if m.get("Message-ID", "").strip() != message_id.strip():
+                return None
+            return {"message_id": m.get("Message-ID"), "subject": _decode(m.get("Subject")), "from": _decode(m.get("From"))}
+        finally:
+            try:
+                im.logout()
+            except Exception:
+                pass
+
+    return await asyncio.to_thread(_sync)

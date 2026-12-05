@@ -26,8 +26,10 @@ def ledger():
     return _ledger
 
 
-def to_atto(fet: float) -> int:
-    return int(round(fet * ATTO))
+def to_atto(fet) -> int:
+    from ..money import to_atto as _a
+
+    return _a(fet)
 
 
 async def balance_fet(address: str) -> float:
@@ -78,26 +80,53 @@ async def transfer(wallet, to_address: str, amount_fet: float, memo: str) -> dic
     return {"rail": "fet_testnet", "tx": tx_hash}
 
 
-async def verify_transfer(tx_hash: str, to_address: str, amount_fet: float) -> tuple[bool, str]:
-    """Independent check against the chain. Never trusts a CommitPayment message on its own."""
+def _sends(raw) -> list[dict]:
+    """Decode every MsgSend in the transaction body (not cosmpy's merged event dict, which also contains fee
+    transfers and keeps only the last attribute set per event type)."""
+    from cosmpy.protos.cosmos.bank.v1beta1.tx_pb2 import MsgSend
+
+    out = []
+    for any_ in raw.tx.body.messages:
+        if any_.type_url.endswith("cosmos.bank.v1beta1.MsgSend"):
+            m = MsgSend.FromString(any_.value)
+            out.append({"from": m.from_address, "to": m.to_address, "coins": [(c.denom, int(c.amount)) for c in m.amount]})
+    return out
+
+
+def match_send(sends: list[dict], to: str, amount_atto: int, denom: str, sender: str | None = None) -> tuple[bool, str]:
+    hits = [s for s in sends if s["to"] == to and s["coins"] == [(denom, amount_atto)] and (sender is None or s["from"] == sender)]
+    if len(hits) == 1:
+        return True, "exact match"
+    if not hits:
+        seen = "; ".join(f"{s['from'][:12]}->{s['to'][:12]} {s['coins']}" for s in sends) or "no MsgSend"
+        return False, f"no send of exactly {amount_atto}{denom} to {to[:14]}" + (f" from {sender[:14]}" if sender else "") + f" (saw {seen})"
+    return False, "ambiguous: several matching sends"
+
+
+async def verify_transfer(tx_hash: str, to_address: str, amount_fet, sender: str | None = None,
+                          memo_contains: str | None = None) -> tuple[bool, str]:
+    """Exact, independent check against the chain: tx succeeded, exactly one MsgSend of EXACTLY the amount in
+    integer atto units and the right denom, to the right recipient, from the expected sender, bound to the hold
+    via the memo. Never trusts a CommitPayment message on its own."""
+    from cosmpy.protos.cosmos.tx.v1beta1.service_pb2 import GetTxRequest
+
+    from ..money import to_atto as atto
+
     def _q():
-        return ledger().query_tx(tx_hash)
+        return ledger().txs.GetTx(GetTxRequest(hash=tx_hash))
 
     try:
-        resp = await asyncio.wait_for(asyncio.to_thread(_q), 30)
+        raw = await asyncio.wait_for(asyncio.to_thread(_q), 30)
     except Exception as e:
-        return False, f"tx not found on chain: {e}"
-    if not resp.is_successful():
-        return False, f"tx failed with code {resp.code}"
-    transfer_ev = resp.events.get("transfer", {})
-    recipient = transfer_ev.get("recipient", "")
-    amount = transfer_ev.get("amount", "")
-    want = f"{to_atto(amount_fet)}{config.FET_DENOM}"
-    if recipient != to_address:
-        return False, f"recipient mismatch ({recipient} != {to_address})"
-    if want not in amount:
-        return False, f"amount mismatch ({amount} != {want})"
-    return True, f"on chain at height {resp.height}"
+        return False, f"tx not found on chain: {type(e).__name__}"
+    if raw.tx_response.code != 0:
+        return False, f"tx failed with code {raw.tx_response.code}"
+    ok, note = match_send(_sends(raw), to_address, atto(amount_fet), config.FET_DENOM, sender)
+    if not ok:
+        return False, note
+    if memo_contains and memo_contains not in (raw.tx.body.memo or ""):
+        return False, "transfer is not bound to this payment (memo mismatch)"
+    return True, f"exact transfer on chain at height {raw.tx_response.height}"
 
 
 def sim_tx(payer: str, payee: str, amount: float, task_id: str) -> str:

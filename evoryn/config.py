@@ -31,7 +31,7 @@ def flag(name: str, default: bool = False) -> bool:
 
 
 # Identity
-SEED_PREFIX = env("EVORYN_SEED_PREFIX", "evoryn-dev-seed-change-me")
+SEED_PREFIX = env("EVORYN_SEED_PREFIX", "evoryn-dev-seed-change-me")  # see production_problems()
 AGENTVERSE_API_KEY = env("AGENTVERSE_API_KEY")
 USE_MAILBOX = flag("EVORYN_MAILBOX", True)
 NETWORK = env("EVORYN_NETWORK", "testnet")
@@ -83,3 +83,27 @@ def capabilities() -> dict[str, bool]:
         "stripe_test": env("STRIPE_SECRET_KEY").startswith("sk_test_"),
         "booking": bool(env("CALCOM_API_KEY") and env("CALCOM_EVENT_TYPE_ID")),
     }
+
+
+DEFAULT_SEED = "evoryn-dev-seed-change-me"
+
+
+def production_problems() -> list[str]:
+    """Settings that must not reach a public deployment. run.py refuses to publish while any are present."""
+    probs = []
+    if SEED_PREFIX == DEFAULT_SEED or len(SEED_PREFIX) < 24:
+        probs.append("EVORYN_SEED_PREFIX is the default or too short: agent keys would be guessable")
+    if flag("EVORYN_PUBLISH", False) and not AGENTVERSE_API_KEY:
+        probs.append("EVORYN_PUBLISH is on but AGENTVERSE_API_KEY is missing")
+    if not env("EVORYN_OWNER_ADDRESS"):
+        probs.append("EVORYN_OWNER_ADDRESS is not set: connected accounts would have no owner")
+    if env("EVORYN_DASHBOARD_HOST", "127.0.0.1") not in {"127.0.0.1", "localhost"} and not env("EVORYN_DASHBOARD_TOKEN"):
+        probs.append("dashboard exposed beyond localhost without an explicit token")
+    if flag("EVORYN_CHAOS", False):
+        probs.append("EVORYN_CHAOS (demo sabotage) must be off")
+    if env("EVORYN_ALLOW_WEAK_SANDBOX").lower() in {"1", "true", "yes"}:
+        probs.append("weak sandbox allowed: generated code would run without isolation")
+    k = env("EVORYN_GRANT_KEY")
+    if k and len(k) < 32:
+        probs.append("EVORYN_GRANT_KEY shorter than 32 characters")
+    return probs

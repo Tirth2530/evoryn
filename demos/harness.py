@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from uuid import uuid4
 
 TMP = tempfile.mkdtemp(prefix="evoryn_demo_")
-os.environ.update({"CALCOM_API_KEY": "cal_fake", "CALCOM_EVENT_TYPE_ID": "4242", "EVORYN_DATA_DIR": TMP, "EVORYN_MAILBOX": "false", "OPENAI_API_KEY": "", "SMTP_USER": "", "AGENTVERSE_API_KEY": "",
+os.environ.update({"CALCOM_BUSINESS_NAME": "EVORYN Demo Garage (team Cal.com test account)", "CALCOM_API_KEY": "cal_fake", "CALCOM_EVENT_TYPE_ID": "4242", "EVORYN_DATA_DIR": TMP, "EVORYN_MAILBOX": "false", "OPENAI_API_KEY": "", "SMTP_USER": "", "AGENTVERSE_API_KEY": "",
                    "EVORYN_PAYMENT_RAIL": "ledger_sim", "EVORYN_CHAOS": "1", "EVORYN_GENESIS_CANDIDATES": "3", "EVORYN_TICK_S": "2"})
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -89,7 +89,7 @@ async def fake_web_search(query: str, instructions: str = ""):
         return {"answer": "Front brake pads and rotors in San Jose typically cost $350 to $650; typical about $480.",
                 "citations": [{"url": "https://www.repairpal.com/estimator/brake-pads-rotors", "title": "RepairPal"},
                               {"url": "https://www.kbb.com/brake-repair-cost", "title": "KBB"}]}
-    return {"answer": f"Researched: {query[:80]}. Key rule found with sources.",
+    return {"answer": "California landlords must return a security deposit within 21 days under Civil Code 1950.5.",
             "citations": [{"url": "https://www.courts.ca.gov/selfhelp-eviction-security-deposit.htm", "title": "CA Courts"}]}
 
 
@@ -107,7 +107,8 @@ async def fake_slots(event_type_id, days=7, tz="America/Los_Angeles"):
 
 async def fake_book(event_type_id, start, name, email, tz, idem, notes=""):
     uid = "bk_" + uuid4().hex[:10]
-    BOOKINGS[uid] = {"uid": uid, "status": "accepted", "start": start, "attendees": [{"email": email, "name": name}]}
+    BOOKINGS[uid] = {"uid": uid, "status": "accepted", "start": start, "eventTypeId": int(event_type_id),
+                     "attendees": [{"email": email, "name": name}], "metadata": {"evoryn_idem": idem[:40]}}
     return {"uid": uid, "status": "accepted", "start": start}
 
 
@@ -115,7 +116,12 @@ async def fake_get_booking(uid):
     return BOOKINGS.get(uid, {"status": "not_found"})
 
 
-calcom.slots, calcom.book, calcom.get_booking = fake_slots, fake_book, fake_get_booking
+async def fake_find_by_idem(idem, email=None):
+    return next(({"uid": b["uid"], "status": b["status"], "start": b["start"]} for b in BOOKINGS.values()
+                 if b["metadata"]["evoryn_idem"] == idem[:40]), None)
+
+
+calcom.slots, calcom.book, calcom.get_booking, calcom.find_by_idem = fake_slots, fake_book, fake_get_booking, fake_find_by_idem
 
 # ----------------------------------------------------------------------------- LLM fakes (deterministic, keyed on prompt role)
 

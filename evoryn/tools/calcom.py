@@ -69,3 +69,17 @@ async def get_booking(uid: str) -> dict:
     r.raise_for_status()
     d = r.json().get("data") or {}
     return d[0] if isinstance(d, list) else d
+
+
+async def find_by_idem(idem: str, email: str | None = None) -> dict | None:
+    """Reconciliation after a lost response: find the booking we already made by its EVORYN metadata."""
+    params = {"take": 100}
+    if email:
+        params["attendeeEmail"] = email
+    async with httpx.AsyncClient(timeout=20) as c:
+        r = await c.get(f"{API}/bookings", params=params, headers=_h(V_BOOKINGS))
+    r.raise_for_status()
+    for b in r.json().get("data") or []:
+        if (b.get("metadata") or {}).get("evoryn_idem") == idem[:40]:
+            return {"uid": b.get("uid"), "status": b.get("status"), "start": b.get("start")}
+    return None

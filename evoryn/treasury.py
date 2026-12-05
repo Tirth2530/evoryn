@@ -68,7 +68,8 @@ async def reconcile(hold: str, verify_fet=None, stripe_replay=None) -> str:
     if rec.rail == "fet_testnet" and rec.tx_ref:
         if verify_fet is None:
             from .tools.chain import verify_transfer as verify_fet
-        ok, note = await verify_fet(rec.tx_ref, wallet, rec.amount_fet)
+        tr = (store.agent("treasurer") or {}).get("manifest", {}).get("wallet")
+        ok, note = await verify_fet(rec.tx_ref, wallet, rec.amount_fet, sender=tr, memo_contains=hold)
         if ok:
             _set(hold, ("settlement_unknown",), "provider_confirmed", verified=True, note="reconciled: " + note)
             store.emit(rec.job_id, "treasurer", "PAYMENT_RECONCILED", {"hold": hold, "tx": rec.tx_ref})

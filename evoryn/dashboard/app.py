@@ -50,6 +50,24 @@ async def auth(request: Request, call_next):
     return resp
 
 
+import re as _re
+
+_EMAIL = _re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")
+_PHONE = _re.compile(r"\+?\d[\d\s().-]{7,}\d")
+
+
+def redact(x):
+    """Minimize personal data even behind the token: emails and phone numbers are masked everywhere."""
+    if isinstance(x, str):
+        x = _EMAIL.sub(lambda m: m.group(0)[0] + "***@" + m.group(0).split("@")[1], x)
+        return _PHONE.sub(lambda m: "***" + _re.sub(r"\D", "", m.group(0))[-2:], x)
+    if isinstance(x, dict):
+        return {k: redact(v) for k, v in x.items()}
+    if isinstance(x, list):
+        return [redact(v) for v in x]
+    return x
+
+
 def _short(user: str | None) -> str:
     return (user[:10] + "…" + user[-4:]) if user and len(user) > 16 else (user or "")
 
@@ -82,7 +100,7 @@ def state():
     for j in store.list_jobs(40):
         if j["job_id"].startswith("monitor"):
             continue
-        jobs.append({**j, "user": _short(j["user"]), "outcome": (j.get("outcome") or "")[:140]})
+        jobs.append(redact({**j, "user": _short(j["user"]), "outcome": (j.get("outcome") or "")[:140]}))
     return JSONResponse({"agents": agents, "jobs": jobs, "capabilities": config.capabilities(),
                          "treasury": store.kv_get("treasury", {}), "network": config.NETWORK,
                          "spend": _totals()})
@@ -101,12 +119,12 @@ def events(after: int = 0, job: str | None = None):
     evs = store.events(job, after_id=after, limit=400)
     for e in evs:
         e["detail"].pop("text", None) if e["type"] == "GOAL_RECEIVED" else None
-    return JSONResponse(evs)
+    return JSONResponse(redact(evs))
 
 
 @app.get("/api/messages")
 def messages(after: int = 0):
-    return JSONResponse(store.messages_since(after, 600))
+    return JSONResponse(redact(store.messages_since(after, 600)))
 
 
 @app.get("/api/job/{job_id}")
@@ -126,13 +144,13 @@ def job(job_id: str):
     trace = [{"id": m["id"], "at": m["at"], "from": m["sender"], "to": m["receiver"], "protocol": m["kind"],
               "detail": {k: v for k, v in m["detail"].items() if k in {"tx", "rail", "amount", "status", "latency", "capability", "hold"}}}
              for m in store.messages_since(0, 5000) if m["job_id"] == job_id][:300]
-    return JSONResponse({"job_id": job_id, "status": j["status"], "user": _short(j["user"]), "outcome": c.get("outcome", "")[:200],
+    return JSONResponse(redact({"job_id": job_id, "status": j["status"], "user": _short(j["user"]), "outcome": c.get("outcome", "")[:200],
                          "budget": store.kv_get(f"budget:{job_id}", 0), "tasks": tasks, "payments": pays, "spend": store.job_spend(job_id),
-                         "trace": trace})
+                         "trace": trace}))
 
 
 @app.get("/api/replay/{job_id}")
 def replay(job_id: str):
     evs = [e for e in store.events(job_id, limit=2000) if e["type"] != "GOAL_RECEIVED"]
     msgs = [m for m in store.messages_since(0, 5000) if m["job_id"] == job_id]
-    return JSONResponse({"events": evs, "messages": msgs})
+    return JSONResponse(redact({"events": evs, "messages": msgs}))

@@ -86,6 +86,12 @@ def payment_decision(executed: bool, outcome_ok: bool, provider_confirmed: bool,
     return "pay"
 
 
+def real_paid(payment_state: str, amount: float) -> float:
+    """Only an on chain transfer confirmed by readback is money paid. Stripe test charges and simulated credits are
+    reported separately and never counted here."""
+    return float(amount) if payment_state == PaymentState.SETTLED_ONCHAIN.value else 0.0
+
+
 _expect: dict[str, str] = {}  # reply key -> address we expect the reply from
 
 # Futures resolved by message handlers. Replies always land on the hiring agent's own handler, which runs in
@@ -417,7 +423,9 @@ class EvoAgent:
             if rail == "stripe_test":
                 ok, note = await stripe_rail.verify(msg.transaction_id, msg.reference, amount, self.skill)
             else:
-                ok, note = await chain.verify_transfer(msg.transaction_id, str(self.wallet.address()), amount)
+                tr_wallet = (store.agent("treasurer") or {}).get("manifest", {}).get("wallet")
+                ok, note = await chain.verify_transfer(msg.transaction_id, str(self.wallet.address()), msg.funds.amount,
+                                                       sender=tr_wallet, memo_contains=msg.reference)
             store.emit(job, self.skill, "PAYMENT_RECEIVED" if ok else "PAYMENT_DISPUTED",
                        {"amount": amount, "tx": msg.transaction_id, "seller_check": note})
             store.log_message(job, self.skill, "treasurer", "CompletePayment" if ok else "CancelPayment", {"tx": msg.transaction_id})
@@ -653,12 +661,13 @@ class EvoAgent:
                 result.status = TaskStatus.VERIFIED.value if result.status == TaskStatus.DELIVERED.value else TaskStatus.AWAITING_EXTERNAL.value
             else:
                 result.status = "unverified"
+        claims.target_outcome = result.status == TaskStatus.VERIFIED.value  # service done AND nothing left waiting on others
         result.evidence_json = dumps(evidence)
         data.update({"_claims": claims.model_dump(), "_verifier": {"notes": vdata.get("notes", [])}, "_outcome": outcome,
                      "_payment": sdata})
         result.data_json = dumps(data)
-        result.price_fet = price if claims.payment in {PaymentState.SETTLED_ONCHAIN.value, PaymentState.SETTLED_TEST.value,
-                                                       PaymentState.SETTLED_SIMULATED.value, "provider_confirmed"} else 0.0
+        result.price_fet = real_paid(claims.payment, price)
+        data["_money"] = {"state": claims.payment, "amount": price, "real_fet_paid": result.price_fet}
         store.emit(job_id, self.skill, "HIRE_CLOSED", {"skill": result.skill, "status": result.status, "claims": claims.model_dump(),
                                                       "paid": result.price_fet, "parent": parent_task}, task_id=result.task_id)
         return result
@@ -677,25 +686,29 @@ class EvoAgent:
     # ------------------------------------------------------------------ direct chat (hire me from ASI:One)
 
     async def on_chat(self, ctx: Context, sender: str, msg: ChatMessage):
+        """Direct hire. Only the operator may hire a specialist directly, and even then it goes through the full
+        pipeline (budget reserve, Verifier, Outcome Judge, payment) as a hire of itself. Everyone else is pointed to
+        EVORYN, which handles consent and pricing. No free paid work for unknown senders."""
         text = msg.text().strip()
         if not text:
             return
+        if sender != config.env("EVORYN_OWNER_ADDRESS"):
+            store.emit("", "security", "DIRECT_HIRE_REFUSED", {"to": self.skill, "sender": sender[:24]})
+            await ctx.send(sender, text_msg(f"**{self.spec.name}**: {self.spec.tagline}\n\nI'm hired through **EVORYN**, which agrees the price "
+                                            "and your consent before any work starts. Ask EVORYN and it will bring me in."))
+            return
         job_id = new_id("direct")
-        store.save_job(job_id, sender, "running", {"outcome": f"Direct hire of {self.spec.name}: {text[:200]}",
-                                                   "budget_fet": self.spec.price_fet * 4})
-        store.kv_set(f"budget:{job_id}", self.spec.price_fet * 4)
-        await ctx.send(sender, text_msg(f"**{self.spec.name}** on it. {self.spec.tagline}"))
-        req = TaskRequest(task_id=new_id("task"), job_id=job_id, skill=self.skill, goal=text,
-                          inputs_json=dumps({"request": text}), hirer=sender)
-        root = grants.root(sender, job_id, self.address, [], self.spec.price_fet * 4)  # direct hires may not contact anyone
-        tok = grants.CURRENT.set(root)
-        try:
-            res = await self.perform(ctx, req)
-        finally:
-            grants.CURRENT.reset(tok)
+        cap = round(self.spec.price_fet * 4, 6)
+        store.save_job(job_id, sender, "running", {"outcome": f"Direct hire of {self.spec.name}: {text[:200]}", "budget_fet": cap})
+        store.kv_set(f"budget:{job_id}", cap)
+        grants.root(sender, job_id, self.address, [], cap)  # direct hires may not contact anyone
+        await ctx.send(sender, text_msg(f"**{self.spec.name}** on it (budget cap {cap:g} FET, paid only if verified)."))
+        res = await self.hire(ctx, self.skill, text, {"request": text}, job_id)
+        d = loads(res.data_json, {}) or {}
+        cl = d.get("_claims", {})
         ev = loads(res.evidence_json, []) or []
-        proof = "\n".join(f"- `{e['kind']}` {e['ref']}{' (sandbox)' if e.get('simulated') else ''}" for e in ev[:8])
-        reply = f"{res.summary}\n\n" + (f"**Proof**\n{proof}\n\n" if proof else "") + \
-                "_Want this done end to end with other specialists? Ask **EVORYN**._"
-        store.save_job(job_id, sender, res.status, {"outcome": text[:200]})
+        proof = "\n".join(f"- `{e['kind']}` {str(e['ref'])[:80]} · {e.get('check', '?')}" for e in ev[:8])
+        reply = (f"{res.summary}\n\n_executed {cl.get('executed')} · provider confirmed {cl.get('provider_confirmed')} · outcome verified "
+                 f"{cl.get('outcome_verified')} · payment {cl.get('payment')}_\n\n" + (f"**Proof**\n{proof}" if proof else ""))
+        store.save_job(job_id, sender, res.status, {"outcome": text[:200], "budget_fet": cap})
         await ctx.send(sender, text_msg(reply))

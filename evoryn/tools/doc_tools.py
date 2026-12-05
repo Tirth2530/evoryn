@@ -77,3 +77,26 @@ def make_ics(title: str, start: datetime, minutes: int = 60, description: str = 
         f"LOCATION:{esc(location)}", "BEGIN:VALARM", "TRIGGER:-PT60M", "ACTION:DISPLAY",
         f"DESCRIPTION:{esc(title)}", "END:VALARM", "END:VEVENT", "END:VCALENDAR", ""])
     return uid, ics
+
+
+BLOBS = FILES / "blobs"
+BLOBS.mkdir(parents=True, exist_ok=True)
+
+
+def blob_put(content: str | bytes) -> str:
+    """Content addressed store so the Verifier can re-hash what an agent says it read."""
+    import hashlib
+
+    data = content.encode() if isinstance(content, str) else content
+    sha = hashlib.sha256(data).hexdigest()
+    p = BLOBS / sha
+    if not p.exists():
+        p.write_bytes(data)
+    return sha
+
+
+def blob_get(ref: str) -> bytes | None:
+    if not ref or not re.fullmatch(r"[0-9a-f]{16,64}", ref):
+        return None
+    hits = [p for p in BLOBS.glob(ref + "*")] if len(ref) < 64 else ([BLOBS / ref] if (BLOBS / ref).exists() else [])
+    return hits[0].read_bytes() if len(hits) == 1 else None

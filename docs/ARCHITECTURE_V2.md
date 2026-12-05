@@ -137,3 +137,26 @@ flowchart TB
   CORE -- gap / failure --> GEN[Genesis: tournament, oracle or examiner tests, isolated sandbox]
   GEN --> NEW[New or evolved agent, same identity]
 ```
+
+
+## v4 changes (independent audit of v3)
+
+Each issue first reproduced as a failing check on v3 (`docs/V4_RED.txt`, 4/25), then fixed (`docs/V4_GREEN.txt`, 25/25).
+
+1. **Exact transfers.** `chain.verify_transfer` decodes MsgSend from GetTx and requires one send of exactly `amount_atto`
+   from the Treasurer to the seller, tx code 0 and the hold in the memo. Substring matching on raw logs is gone.
+2. **Citations.** Answers become structured claims (one per sentence: its figures, or distinctive words). A page confirms
+   only when every term of one claim co-occurs within a window. No claims attached means unconfirmed.
+3. **email_found.** Re-read from the owner's mailbox by the Verifier; fabricated ids fail.
+4. **Direct hire.** Non-owners are redirected to EVORYN with zero work done; the owner's direct hire runs through reserve,
+   Verifier, Judge and settlement like any hire. Per sender hourly rate limit on new requests.
+5. **Bookings.** Provider identity (event type), attendee and start instant are checked; the business name comes from
+   config and a different requested business is called out explicitly.
+6. **Lost responses.** Booker passes a reconcile function (`calcom.find_by_idem`) to `external_once`.
+7. **Durable before wake.** `external_once` writes the effect row before signaling in process waiters. (Under asyncio this
+   could not be reproduced, as there was no await between the two; fixed anyway and covered by the concurrency check.)
+8. **Money.** `real_paid()` counts only `settled_onchain`; `summarize_money()` buckets everything else; a `target_outcome`
+   claim separates "service done" from "your goal reached".
+9. **Self attested evidence.** computation, test_report and document are recomputed, re-run or re-hashed by the Verifier.
+10. **Production gate.** `config.production_problems()`; `run.py` refuses to publish while any exist. Dashboard masks emails
+    and phone numbers in every response.

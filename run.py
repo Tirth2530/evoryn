@@ -65,6 +65,12 @@ def background_tasks(agents) -> list[asyncio.Task]:
 
 
 async def main():
+    probs = config.production_problems()
+    if probs and config.flag("EVORYN_PUBLISH", False):
+        print("Refusing to publish:\n  - " + "\n  - ".join(probs))
+        sys.exit(2)
+    for p in probs:
+        logging.getLogger("evoryn").warning(f"not production safe: {p}")
     agents = build()
     print("\n  EVORYN agents")
     for a in agents:

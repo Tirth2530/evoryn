@@ -1,0 +1,38 @@
+v4 regression suite run against UNCHANGED v3 code (commit d6d550a) to reproduce each audit finding.
+Notes: #7 does not reproduce under asyncio (no await between ev.set() and the DB write); fixed anyway. 2d/3b/5d are positive controls.
+
+1. exact on chain transfer verification
+  FAIL  1a overlapping digits: 1.5 FET transfer does not verify a 0.5 FET payment  [on chain at height 123]
+  FAIL  1b exact amount, sender, recipient and hold memo verify  [TypeError: verify_transfer() got an unexpected keyword argument 'sender']
+  FAIL  1c wrong sender rejected  [TypeError: verify_transfer() got an unexpected keyword argument 'sender']
+  FAIL  1d transfer not bound to this hold (memo) rejected  [TypeError: verify_transfer() got an unexpected keyword argument 'sender']
+2. web citations need claim support
+  FAIL  2a reachable page with no claim terms is NOT confirmed  [confirmed: fetched; reachability only (no claim terms to check)]
+  FAIL  2b one incidental term without the asserted fact is NOT confirmed  [confirmed: page supports the claim (mentions 480)]
+  FAIL  2c terms far apart (no supported relationship) are NOT confirmed  [confirmed: fetched; reachability only (no claim terms to check)]
+  PASS  2d page stating the full claim is confirmed  [confirmed: fetched; reachability only (no claim terms to check)]
+3. email_found is read back from the owner mailbox
+  FAIL  3a well formed but fabricated Message-ID is rejected  [confirmed: message located in the user's inbox]
+  PASS  3b real message found in the owner mailbox is confirmed  [confirmed: message located in the user's inbox]
+4. direct hire can't bypass consent, budget and verification
+  FAIL  4a unknown sender gets no paid work done for free  [work calls: 1]
+5/6. Cal.com booking identity and lost response recovery
+  FAIL  5a booking on another event type fails  [confirmed: Cal.com booking b1 accepted for 2026-12-08T17:00:00.000Z]
+  FAIL  5b booking for another attendee fails  [confirmed: Cal.com booking b2 accepted for 2026-12-08T17:00:00.000Z]
+  FAIL  5c booking at another time fails  [confirmed: Cal.com booking b3 accepted for 2026-12-09T10:00:00.000Z]
+  PASS  5d matching booking is confirmed  [confirmed: Cal.com booking b4 accepted for 2026-12-08T17:00:00.000Z]
+  FAIL  5e a requested shop name is never shown as the confirmed provider  [Booked brakes with Joe's Garage for 2026-12-08T17:00:00.000Z (Cal.com srv_1, status accepted).]
+  FAIL  6 accepted booking with lost response is reconciled after restart, not re-booked  [NeedsReconciliation: book:4242 may already have happened (state unknown); not repeating it]
+7. duplicate waiters see the durable result
+  PASS  7 two simultaneous callers both get the same result, provider called once  [calls=1 a={'ref': 'R1'} b={'ref': 'R1', '_replayed': True}]
+8. simulated settlements are never 'paid'
+  FAIL  8 all simulated mission reports 0 real FET paid, simulated credits separately  [ImportError: cannot import name 'summarize_money' from 'evoryn.agents.core' (/home/claude/evoryn/evoryn/agents/core.py)]
+9. local evidence is re-derived by the Verifier
+  FAIL  9a computation with nothing to recompute is unconfirmed  [confirmed: deterministic computation recorded]
+  FAIL  9b computation whose recomputation disagrees fails  [confirmed: deterministic computation recorded]
+  FAIL  9c test report claiming 'passed' is re-run by the Verifier and fails  [confirmed: hidden tests 5/5]
+  FAIL  9d bare content hash with no stored content is unconfirmed  [confirmed: content hash recorded]
+10. unsafe defaults and data minimization
+  FAIL  10a publishing with the default seed prefix is refused  [AttributeError: module 'evoryn.config' has no attribute 'production_problems']
+  FAIL  10b dashboard events mask emails and phone numbers  [[{'id': 3, 'event_id': 'evt_262a939b19', 'job_id': 'j10', 'task_id': '', 'agent': 'courier', 'type': 'TASK_STARTED', 'detail': {'goal': 'email alice@example.com]
+4/25 v4 checks passed

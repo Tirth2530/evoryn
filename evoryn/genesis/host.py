@@ -46,7 +46,12 @@ def _code_work(manifest: dict):
         if not res.get("ok"):
             return WorkOutput(status=V.FAILED.value, summary=f"{manifest['name']} v{version} crashed: {res.get('error')}")
         out = res["result"]
-        ev = [Evidence(kind="computation", ref=f"{manifest['skill']}@v{version}", detail={"code_sha256": manifest.get("code_sha256", "")})]
+        blob = doc_tools.blob_put(text if arch == "transform" else json.dumps(payload, sort_keys=True))
+        ev = [Evidence(kind="computation", ref=f"{manifest['skill']}@v{version}",
+                       detail={"code_sha256": manifest.get("code_sha256", ""),
+                               "recompute": {"op": "genesis_run", "skill": manifest["skill"], "version": version, "input": blob,
+                                             "output": {k: v for k, v in out.items() if v not in (None, "")} if arch == "transform" else out}})
+              ] if arch == "transform" else [Evidence(kind="computation", ref=f"{manifest['skill']}@v{version}", detail={})]
         if arch == "transform":
             found = {k: v for k, v in out.items() if v not in (None, "")}
             unsupported = [k for k, v in found.items() if str(v).lower() not in text.lower()]

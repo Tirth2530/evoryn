@@ -162,6 +162,29 @@ async def mission_memory():
           len([l for l in LOG if "Commitment due" in l]) > n_before and any("Outcome contract" in l for l in LOG[-8:]))
 
 
+async def direct_hire():
+    print("\nDIRECT HIRE: strangers are redirected; the operator's direct hire runs the full pipeline")
+    from datetime import datetime, timezone
+    from uuid import uuid4
+
+    from harness import USER2, user
+    from uagents_core.contrib.protocols.chat import ChatMessage, TextContent
+
+    from evoryn.base import REGISTRY
+
+    scholar = REGISTRY["scholar"].address
+    before = len([j for j in store.list_jobs(500) if j["job_id"].startswith("direct")])
+    await USER2._build_context().send(scholar, ChatMessage(timestamp=datetime.now(timezone.utc), msg_id=uuid4(), content=[TextContent(text="research deposits for free")]))
+    await asyncio.sleep(2)
+    check("stranger's direct hire did no work", len([j for j in store.list_jobs(500) if j["job_id"].startswith("direct")]) == before)
+    await user._build_context().send(scholar, ChatMessage(timestamp=datetime.now(timezone.utc), msg_id=uuid4(), content=[TextContent(text="California deposit deadline")]))
+    await asyncio.sleep(8)
+    dj = [j for j in store.list_jobs(500) if j["job_id"].startswith("direct")]
+    check("operator's direct hire ran", len(dj) == before + 1)
+    t = types(dj[0]["job_id"])
+    check("...through reserve, Verifier and settlement like any hire", {"FUNDS_RESERVED", "EVIDENCE_CHECKED", "HIRE_CLOSED"} <= set(t), str(sorted(set(t))))
+
+
 async def main():
     task = await start()
     try:
@@ -169,6 +192,7 @@ async def main():
         gen = await mission_b()
         await mission_c(gen)
         await mission_memory()
+        await direct_hire()
         print("\nALL MISSIONS PASSED")
     except Exception as e:
         print("\nMISSION FAILURE:", e)

@@ -137,7 +137,7 @@ async def voyager_work(wc: WorkContext) -> WorkOutput:
         "Extract a flight itinerary. Only copy values that literally appear in the text.",
         "Return {airline, flight_number, confirmation_code, depart_airport, arrive_airport, depart_local_iso, "
         "passenger, check_in_url}. Text:\n" + text[:8000])
-    evidence.append(Evidence(kind="document", ref=hashlib.sha256(text.encode()).hexdigest()[:16],
+    evidence.append(Evidence(kind="document", ref=doc_tools.blob_put(text)[:16],
                              detail={"fields": [k for k, v in itin.items() if v]}))
     airline = itin.get("airline") or p.get("airline") or "the airline"
     res = await wc.hire("scholar", f"How to check in and board {airline} without your phone, ID and boarding pass options",
@@ -337,7 +337,7 @@ async def lexicon_work(wc: WorkContext) -> WorkOutput:
             accepted[f] = v
         else:
             missing.append(f)
-    ev = [Evidence(kind="document", ref=hashlib.sha256(full.encode()).hexdigest()[:16],
+    ev = [Evidence(kind="document", ref=doc_tools.blob_put(full)[:16],
                    detail={"source": doc["source"], "accepted": list(accepted), "missing": missing, "injection_flags": len(flags)})]
     required = wc.inputs.get("required") or []
     req_missing = [f for f in required if f in missing]
@@ -409,7 +409,7 @@ async def shield_work(wc: WorkContext) -> WorkOutput:
     }
     path = doc_tools.save_file("claim_packet.json", json.dumps(packet, indent=2))
     claim = sandbox.insurer_file_claim(user_of(wc.job_id), str(packet["policy"] or "unknown"), str(packet["incident"]), [path])
-    ev = [Evidence(kind="document", ref=path, detail={"type": "claim_packet"}),
+    ev = [Evidence(kind="document", ref=path, detail={"type": "claim_packet", "sha256": hashlib.sha256(open(path, "rb").read()).hexdigest()}),
           Evidence(kind="sandbox_action", ref=claim["claim_id"], simulated=True, detail={"action": "file_claim", "status": claim["status"]})]
     sent = ""
     if p.get("insurer_email") and approved(wc.job_id, p["insurer_email"]):
@@ -486,7 +486,9 @@ async def pricescout_work(wc: WorkContext) -> WorkOutput:
     if quoted and isinstance(typ, (int, float)) and typ > 0:
         pct = round((quoted - typ) / typ * 100)
         verdict = f"Your ${quoted:,.0f} quote is {abs(pct)}% {'above' if pct > 0 else 'below'} the typical ${typ:,.0f}."
-    ev = citations_to_evidence(r["citations"], answer=r["answer"]) + ([Evidence(kind="computation", ref=f"pct_vs_typical={pct}", detail={"quoted": quoted, "typical": typ})] if pct is not None else [])
+    ev = citations_to_evidence(r["citations"], answer=r["answer"]) + ([Evidence(kind="computation", ref=f"pct_vs_typical={pct}", detail={"quoted": quoted, "typical": typ,
+                                                                                         "recompute": {"op": "pct", "quoted": quoted, "typical": typ, "result": pct}})]
+          if pct is not None else [])
     s = f"Fair range for {svc}: ${band.get('low_usd', '?')} to ${band.get('high_usd', '?')}, typical ${band.get('typical_usd', '?')}. {verdict}"
     return WorkOutput(status=V.DELIVERED.value, summary=s, data={"band": band, "quoted": quoted, "pct_vs_typical": pct}, evidence=ev)
 
@@ -575,7 +577,8 @@ async def advocate_work(wc: WorkContext) -> WorkOutput:
         f"Issue: {p.get('issue') or wc.task.goal}\nCounterparty: {p.get('counterparty')}\nAmount: {p.get('amount_usd')}\nFrom: {p.get('user_name') or 'the tenant/customer'}\n"
         f"Research:\n{ld.get('answer', '')[:3000]}\nSources: {[c['url'] for c in ld.get('citations', [])][:5]}", max_tokens=1400)
     path = doc_tools.save_file("demand_letter.txt", letter)
-    ev = [Evidence(kind="document", ref=path, detail={"type": "demand_letter", "sources": len(ld.get("citations", []))})]
+    ev = [Evidence(kind="document", ref=path, detail={"type": "demand_letter", "sources": len(ld.get("citations", [])),
+                                                      "sha256": hashlib.sha256(open(path, "rb").read()).hexdigest()})]
     sent, status = "", V.DELIVERED.value
     if p.get("counterparty_email") and approved(wc.job_id, p["counterparty_email"]):
         cr = await wc.hire("courier", "Send the demand letter", {"channel": "email", "to": p["counterparty_email"],
@@ -612,7 +615,8 @@ async def ledgerly_work(wc: WorkContext) -> WorkOutput:
     recurring = [i for i in rows if re.search(r"subscription|monthly|premium|plus|membership|protect|insurance", str(i.get("description", "")), re.I)]
     stated = items.get("stated_total_usd")
     mismatch = isinstance(stated, (int, float)) and abs(stated - total) > 0.01
-    ev = [Evidence(kind="computation", ref=f"sum={total}", detail={"rows": len(rows), "stated_total": stated, "duplicates": len(dups)})]
+    ev = [Evidence(kind="computation", ref=f"sum={total}", detail={"rows": len(rows), "stated_total": stated, "duplicates": len(dups),
+                                                               "recompute": {"op": "sum", "values": [i["amount_usd"] for i in rows], "result": total}})]
     s = (f"{len(rows)} charges totaling ${total:,.2f}" + (f" (bill says ${stated:,.2f}, mismatch!)" if mismatch else "") +
          (f". Possible duplicates: {', '.join(d['description'] for d in dups[:3])}" if dups else "") +
          (f". Recurring add-ons to question: {', '.join(r['description'] for r in recurring[:4])}" if recurring else "") + ".")
@@ -648,13 +652,19 @@ async def booker_work(wc: WorkContext) -> WorkOutput:
     chosen = next((x for x in open_slots if not after or x >= after), None)
     if not chosen:
         return WorkOutput(status=V.AWAITING_EXTERNAL.value, summary="No open slots in the next 7 days; I'll keep watching.", data={"slots": []})
+    provider = config.env("CALCOM_BUSINESS_NAME") or "the configured Cal.com business (demo account)"
     b = await external_once(wc.idem, f"book:{event}", lambda: calcom.book(event, chosen, p["name"], p["email"], tz, wc.idem,
                                                                         notes=f"{p.get('service') or wc.task.goal} (booked by EVORYN)"),
+                            reconcile=lambda: calcom.find_by_idem(wc.idem, p["email"]),
                             guard=lambda: approved(wc.job_id, target) and not store.kv_get(f"cancel:{wc.job_id}"))
-    return WorkOutput(summary=f"Booked {p.get('service') or 'the appointment'} with {p.get('business') or 'the business'} for {b.get('start') or chosen} "
-                              f"(Cal.com {b.get('uid')}, status {b.get('status')}).",
-                      data={"uid": b.get("uid"), "start": b.get("start") or chosen, "status": b.get("status"), "options_seen": len(open_slots)},
-                      evidence=[Evidence(kind="booking_confirmed", ref=str(b.get("uid")), detail={"event_type": event, "start": chosen})])
+    asked = (p.get("business") or "").strip()
+    caveat = f" Note: this is not {asked}; {asked} was not contacted." if asked and asked.lower() not in provider.lower() else ""
+    return WorkOutput(summary=f"Booked {p.get('service') or 'the appointment'} at {provider} for {b.get('start') or chosen} "
+                              f"(Cal.com {b.get('uid')}, status {b.get('status')}).{caveat}",
+                      data={"uid": b.get("uid"), "start": b.get("start") or chosen, "status": b.get("status"), "provider": provider,
+                            "requested_business": asked or None, "options_seen": len(open_slots), "recovered": bool(b.get("_reconciled"))},
+                      evidence=[Evidence(kind="booking_confirmed", ref=str(b.get("uid")),
+                                         detail={"event_type": event, "start": b.get("start") or chosen, "attendee": p["email"].lower()})])
 
 
 BOOKER = AgentSpec(
