@@ -74,6 +74,7 @@ async def treasurer_work(wc: WorkContext) -> WorkOutput:
 
     if op != "settle":
         return WorkOutput(status=V.BLOCKED.value, summary=f"Unknown op {op}")
+    record_economy(hold_id, i.get("economy") or "token")
     if not store.transition_payment(hold_id, (P.RESERVED.value,), "payment_pending"):
         st = _state(hold_id)  # duplicate or in flight: never pay twice
         wc.emit("DUPLICATE_PAYMENT_IGNORED", {"hold": hold_id, "state": st["state"]})
@@ -103,6 +104,25 @@ async def treasurer_work(wc: WorkContext) -> WorkOutput:
             {"amount": amount, "payee": payee["skill"], "state": st["state"], "rail": st["rail"], "tx": st["tx"],
              "verified": st["verified"], "explorer": st["explorer"], "protocol": outcome.get("protocol")})
     return WorkOutput(summary=f"{payee['skill']}: {st['state']} {amount:g} FET via {st['rail']}", data={**st, **outcome}, evidence=ev)
+
+
+def record_economy(hold: str, economy: str) -> None:
+    """Can only get stricter: once a hold is in the demo economy it stays there."""
+    if store.kv_get(f"economy:{hold}") != "demo":
+        store.kv_set(f"economy:{hold}", "demo" if economy == "demo" else "token")
+
+
+def choose_rails(hold: str, balance_fet: float, amount: float) -> list[str]:
+    """Rails the Treasurer will try, in order. A hold in the demo economy (simulation verified work) only ever gets a
+    simulated credit, no matter how well funded the treasury is."""
+    if store.kv_get(f"economy:{hold}") == "demo":
+        return ["ledger_sim"]
+    rails = [chain.pick_rail(balance_fet, amount)]
+    if rails[0] == "fet_testnet":
+        rails += ["stripe_test" if chain.pick_rail(-1, amount) == "stripe_test" else "ledger_sim"]
+    if rails[-1] != "ledger_sim":
+        rails.append("ledger_sim")
+    return list(dict.fromkeys(rails))
 
 
 class TreasurerAgent(EvoAgent):
@@ -175,11 +195,7 @@ class TreasurerAgent(EvoAgent):
                     _resolve(f"pay:{hold}", {"protocol": "rejected", "problems": problems})
                 return
             bal = await chain.balance_fet(str(self.wallet.address()))
-            rails = [chain.pick_rail(bal, rec.amount_fet)]
-            if rails[0] == "fet_testnet":
-                rails += ["stripe_test" if chain.pick_rail(-1, rec.amount_fet) == "stripe_test" else "ledger_sim"]
-            if rails[-1] != "ledger_sim":
-                rails.append("ledger_sim")
+            rails = choose_rails(hold, bal, rec.amount_fet)
             result = {"state": "failed_no_transfer"}
             for rail in rails:
                 if rail == "ledger_sim":
@@ -440,18 +456,29 @@ async def _check_one(e: dict, job_id: str = "") -> tuple[str, str]:
             emails = [str(a.get("email", "")).lower() for a in b.get("attendees") or []]
             e.setdefault("detail", {})["observed"] = {"status": b.get("status"), "start": b.get("start"), "uid": b.get("uid"),
                                                       "event_type": ev_id, "attendees": emails}
+            from .. import intents
+
             configured = config.env("CALCOM_EVENT_TYPE_ID")
             problems = []
-            if str(ev_id) != str(configured) or str(ev_id) != str(d.get("event_type")):
+            # 1. against the user approved intent (the contract), not the agent's own account of what it did
+            intent = intents.booking(job_id) if job_id else None
+            if not intent:
+                return C.UNCONFIRMED.value, "no approved booking intent for this job: nothing to compare the booking against"
+            ok_i, why_i = intents.check_booking_readback(intent, b)
+            if not ok_i:
+                problems.append(why_i)
+            # 2. the agent's claim must also agree with the provider (a mismatch means the agent misreported)
+            if str(ev_id) != str(configured):
                 problems.append(f"event type {ev_id} is not the configured provider event {configured}")
-            if str(d.get("attendee", "")).lower() not in emails:
-                problems.append("attendee does not match the person it was booked for")
-            if not _same_instant(b.get("start"), d.get("start")):
-                problems.append(f"start {b.get('start')} differs from the agreed slot {d.get('start')}")
+            if d.get("start") and not _same_instant(b.get("start"), d.get("start")):
+                problems.append(f"start {b.get('start')} differs from what the agent reported ({d.get('start')})")
+            if d.get("attendee") and str(d.get("attendee", "")).lower() not in emails:
+                problems.append("agent reported a different attendee than Cal.com shows")
             if problems:
                 return C.FAILED.value, "; ".join(problems)
+            e["detail"]["intent_id"] = intent["intent_id"]
             if str(b.get("status", "")).lower() == "accepted":
-                return C.CONFIRMED.value, f"Cal.com booking {b.get('uid')} accepted for {b.get('start')} on the configured event"
+                return C.CONFIRMED.value, f"Cal.com booking {b.get('uid')} accepted for {b.get('start')}, matching the approved intent"
             if str(b.get("status", "")).lower() in {"cancelled", "rejected"}:
                 return C.FAILED.value, f"Cal.com booking {b.get('status')}"
             return C.UNCONFIRMED.value, f"Cal.com booking status {b.get('status')}"
@@ -464,17 +491,27 @@ async def _check_one(e: dict, job_id: str = "") -> tuple[str, str]:
         if kind == "web_citation":
             if not ref.startswith("http"):
                 return C.FAILED.value, "not a URL"
-            claims = d.get("claims") or ([d["claim_terms"]] if d.get("claim_terms") else [])
-            claims = [[str(t) for t in c if str(t).strip()] for c in claims if c]
-            if not claims:
+            from .. import entail
+
+            raw = d.get("claims") or ([d["claim_terms"]] if d.get("claim_terms") else [])
+            claims = [c for c in raw if isinstance(c, dict) and c.get("text")]
+            if not raw:
                 return C.UNCONFIRMED.value, "no claim attached: a page that loads is not support for anything"
+            if not claims:
+                return C.UNCONFIRMED.value, "claim is a bare list of terms with no statement or subject: co-occurrence is not support"
             state, note, text = await _fetch_page(ref)
             if state != C.CONFIRMED.value:
                 return state, note
+            last = ""
             for c in claims:
-                if supports(text, c):
-                    return C.CONFIRMED.value, f"page states the claim ({', '.join(c[:4])} together)"
-            return C.UNCONFIRMED.value, f"page loads but does not state any attached claim together ({claims[0][:4]})"
+                st, why, passage = await entail.supported(text, c)
+                if st == C.CONFIRMED.value:
+                    e.setdefault("detail", {}).update({"passage": passage[:500], "supported_claim": c["text"][:300], "method": entail.mode()})
+                    return C.CONFIRMED.value, f"{why}: \"{passage[:140]}\""
+                if st == C.FAILED.value:
+                    return C.FAILED.value, why
+                last = why
+            return C.UNCONFIRMED.value, f"no source sentence states an attached claim ({last})"
         if kind == "osm_place":
             if "openstreetmap.org/" not in ref:
                 return C.FAILED.value, "not an OpenStreetMap object"
@@ -510,17 +547,33 @@ async def _check_one(e: dict, job_id: str = "") -> tuple[str, str]:
         if kind == "document":
             import hashlib as _h
 
-            p = Path(ref)
-            if p.suffix and p.exists():
-                want = d.get("sha256")
-                if want and _h.sha256(p.read_bytes()).hexdigest() != want:
+            # only job bound artifacts count: written through doc_tools for THIS job, full hash recorded at write time
+            if "/" in ref or ref.endswith((".json", ".txt", ".pdf", ".ics", ".md")):
+                p = Path(ref).resolve()
+                want = str(d.get("sha256") or "")
+                if len(want) != 64:
+                    return C.UNCONFIRMED.value, "document has no full content hash: existence of a file proves nothing"
+                rec = store.artifact_for(job_id, want) if job_id else None
+                if not rec:
+                    return C.FAILED.value, "not an artifact of this job (no write record for this job and hash)"
+                if Path(rec["path"]).resolve() != p or not str(p).startswith(str(doc_tools.ARTIFACTS.resolve())):
+                    return C.FAILED.value, "path is outside this job's artifact store"
+                data = p.read_bytes() if p.exists() else b""
+                if _h.sha256(data).hexdigest() != want:
                     return C.FAILED.value, "artifact content changed since it was recorded"
-                return C.CONFIRMED.value, "artifact present" + (" and hash matches" if want else " (existence only)")
+                missing = [m for m in d.get("must_contain") or [] if m.encode() not in data]
+                if not data or missing:
+                    return C.FAILED.value, f"artifact lacks the promised content {missing}" if missing else "artifact is empty"
+                return C.CONFIRMED.value, f"job artifact by {rec['agent'] or '?'} re-hashed and matches"
             blob = doc_tools.blob_get(ref)
             if blob is None:
                 return C.UNCONFIRMED.value, "content hash with no stored content to re-hash"
-            ok = _h.sha256(blob).hexdigest().startswith(ref)
-            return (C.CONFIRMED.value, "stored content re-hashed and matches") if ok else (C.FAILED.value, "stored content hash mismatch")
+            sha = _h.sha256(blob).hexdigest()
+            if not sha.startswith(ref):
+                return C.FAILED.value, "stored content hash mismatch"
+            if not (job_id and store.artifact_for(job_id, sha)):
+                return C.UNCONFIRMED.value, "stored content exists but was not recorded for this job"
+            return C.CONFIRMED.value, "job bound content re-hashed and matches"
         if kind == "calendar_ics":
             ok = Path(ref).exists() and "BEGIN:VCALENDAR" in Path(ref).read_text()
             return (C.CONFIRMED.value, "valid ICS file") if ok else (C.FAILED.value, "ICS missing or invalid")

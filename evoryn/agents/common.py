@@ -105,18 +105,13 @@ def claim_terms(text: str, limit: int = 6) -> list[str]:
 STOP = {"should", "would", "could", "their", "there", "these", "those", "about", "which", "other", "within", "without", "between"}
 
 
-def claims_from(answer: str, limit: int = 6) -> list[list[str]]:
-    """Structured claims: one per sentence, as the set of figures (or, failing that, distinctive words) that a source
-    must state TOGETHER to support it."""
-    out = []
-    for sent in re.split(r"(?<=[.!?;])\s+", answer or ""):
-        terms = claim_terms(sent)
-        if not terms:
-            words = [w.lower() for w in re.findall(r"[A-Za-z][A-Za-z-]{6,}", sent) if w.lower() not in STOP]
-            terms = list(dict.fromkeys(words))[:3] if len(words) >= 2 else []
-        if terms:
-            out.append(terms)
-    return out[:limit]
+def claims_from(answer: str, limit: int = 6) -> list[dict]:
+    """Structured claims, one per sentence of the answer: its text, figures with units, years, subject words,
+    negation and comparison direction. The Verifier needs ONE source sentence that states a claim (see entail.py)."""
+    from ..entail import make_claim, sentences
+
+    out = [make_claim(s) for s in sentences(answer or "")]
+    return [c for c in out if c["subject"] and (c["figures"] or len(c["subject"]) >= 2)][:limit]
 
 
 def citations_to_evidence(citations: list[dict], limit: int = 6, answer: str = "") -> list[Evidence]:

@@ -58,10 +58,24 @@ async def _treasury_check():
         store.kv_set("treasury", {"address": addr, "balance_fet": await chain.balance_fet(addr), "network": config.NETWORK})
 
 
+async def _payment_sweep():
+    from evoryn import treasury
+
+    while True:
+        try:
+            r = await treasury.sweep()
+            if any(r.values()):
+                logging.getLogger("evoryn").info(f"payment sweep {r}")
+        except Exception as e:
+            logging.getLogger("evoryn").error(f"payment sweep failed: {e}")
+        await asyncio.sleep(float(config.env("EVORYN_SWEEP_S", "120")))
+
+
 def background_tasks(agents) -> list[asyncio.Task]:
     """Schedulers run as plain asyncio tasks so they don't depend on uAgents startup hooks (which wait on network)."""
     core = agents[0]
-    return [asyncio.create_task(core.background()), asyncio.create_task(_health_loop()), asyncio.create_task(_treasury_check())]
+    return [asyncio.create_task(core.background()), asyncio.create_task(_health_loop()), asyncio.create_task(_treasury_check()),
+            asyncio.create_task(_payment_sweep())]
 
 
 async def main():

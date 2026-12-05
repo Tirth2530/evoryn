@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import re
 import time
 import traceback
 from dataclasses import dataclass, field
@@ -84,6 +85,46 @@ def payment_decision(executed: bool, outcome_ok: bool, provider_confirmed: bool,
     if requires_provider and not provider_confirmed:
         return "hold"
     return "pay"
+
+
+def economic_work_id(user: str, job_id: str, step: str, provider: str, price: float, version: str) -> str:
+    """Stable identity of one paid award: (user, job, step, provider, approved quote, provider version). Persisted before
+    dispatch; every retry of the same award maps to the same hold and at most one settlement."""
+    from decimal import Decimal
+
+    q = format(Decimal(str(price)).normalize(), "f")
+    return "work_" + hashlib.sha256(f"{user}|{job_id}|{step}|{provider}|{q}|{version}".encode()).hexdigest()[:32]
+
+
+SIMULATION, TEST_PROVIDER, REAL_PROVIDER, COMPUTATIONAL = ("simulation_verified", "test_provider_verified", "real_provider_verified",
+                                                          "computational_verified")
+TEST_PROVIDER_KINDS = {"booking_confirmed"}  # the team's own Cal.com demo account is a test provider, not a third party
+
+
+def acceptance_mode(evidence: list[dict], manifest: dict) -> str:
+    """What kind of acceptance this outcome actually has. Any simulated outcome evidence makes the whole outcome a
+    simulation (payment receipts excluded: they describe how WE paid, not what the seller did)."""
+    ev = [e for e in evidence if e.get("kind") != "transaction"]
+    if any(e.get("check") == "simulated" or e.get("simulated") for e in ev):
+        return SIMULATION
+    confirmed = [e for e in ev if e.get("check") == "confirmed"]
+    provider = [e for e in confirmed if e.get("kind") in {"email_sent", "email_found", "sms_sent", "call_completed", "booking_confirmed",
+                                                         "registration", "breach_api", "osm_place", "web_citation"}]
+    if any(e.get("kind") in TEST_PROVIDER_KINDS and config.env("CALCOM_IS_THIRD_PARTY", "false").lower() != "true" for e in provider):
+        return TEST_PROVIDER
+    if provider:
+        return REAL_PROVIDER
+    return COMPUTATIONAL
+
+
+def settlement_economy(mode: str, manifest: dict) -> str:
+    """Which money may move. 'demo' = simulated credit only. 'token' = the configured token rails (Dorado testnet FET,
+    Stripe test). Simulated work is never paid on a token rail, whatever its criteria say."""
+    if mode == SIMULATION:
+        return "demo"
+    if manifest.get("service_class") == "real_world_action" and mode not in {REAL_PROVIDER, TEST_PROVIDER}:
+        return "demo"
+    return "token"
 
 
 def real_paid(payment_state: str, amount: float) -> float:
@@ -585,7 +626,7 @@ class EvoAgent:
 
     async def hire(self, ctx: Context, skill: str, goal: str, inputs: dict, job_id: str, depth: int = 0,
                    max_price: float | None = None, parent_task: str = "", criteria: list[dict] | None = None,
-                   price: float | None = None) -> TaskResult:
+                   price: float | None = None, _failover: bool = True) -> TaskResult:
         """Paid, verified delegation. Returns the seller's TaskResult with `_claims`, `_verifier`, `_outcome`,
         `_payment` attached in data_json and a display status derived from the claims."""
         target = store.agent(skill)
@@ -597,7 +638,28 @@ class EvoAgent:
             store.emit(job_id, self.skill, "QUOTE_REJECTED", {"skill": skill, "price": price, "max": max_price})
             return TaskResult(task_id=new_id("task"), job_id=job_id, skill=skill, status=TaskStatus.BLOCKED.value,
                               summary=f"{skill} costs {price:g} FET, above the {max_price:g} FET limit")
-        hold_id = new_id("hold")
+        step = (inputs or {}).get("_idem")
+        work_id = None
+        if step:  # a step with identity: one award, one hold, at most one settlement, across retries and restarts
+            user = (store.get_job(job_id) or {}).get("user", "")
+            base_id = work_id = economic_work_id(user, job_id, step, skill, price, str(target["manifest"].get("version", "")))
+            w = store.work_award(work_id, job_id, user, step, skill, price, str(target["manifest"].get("version", "")), new_id("hold"))
+            n = 0
+            while w["state"] in {"released", "superseded"}:
+                # nothing was paid on that attempt: a new attempt is allowed, as its own award with its own hold
+                n += 1
+                work_id = f"{base_id}_a{n}"
+                w = store.work_award(work_id, job_id, user, step, skill, price, str(target["manifest"].get("version", "")), new_id("hold"))
+            if w["state"] == "settled" and w["result"]:  # money moved: replay, never re-run (held re-checks on the SAME hold)
+                store.emit(job_id, self.skill, "WORK_REPLAYED", {"skill": skill, "work": work_id, "state": w["state"]})
+                res = TaskResult(**w["result"])
+                d = loads(res.data_json, {}) or {}
+                d["_replayed"] = True
+                res.data_json = dumps(d)
+                return res
+            hold_id = w["hold_id"]
+        else:
+            hold_id = new_id("hold")
         reserve = await self.call(ctx, "treasurer", "reserve", {"op": "reserve", "hold_id": hold_id, "payee_skill": skill,
                                                                 "amount": price, "payer_skill": self.skill}, job_id, depth)
         if reserve.status != TaskStatus.DELIVERED.value:
@@ -613,7 +675,15 @@ class EvoAgent:
             if plan.get("action") in {"retry", "failover"}:
                 alt = plan.get("skill", skill)
                 store.emit(job_id, "watchdog", "RETRY_SCHEDULED", {"skill": alt, "reason": result.summary[:200]})
-                result = await self.call(ctx, alt, goal, inputs, job_id, depth)
+                if alt == skill:
+                    result = await self.call(ctx, alt, goal, inputs, job_id, depth)  # same award, same hold
+                elif _failover:
+                    # a different provider is a NEW award with its own authorized charge; the old hold is resolved first
+                    await self.call(ctx, "treasurer", "release", {"op": "release", "hold_id": hold_id, "payee_skill": skill,
+                                                                  "amount": price, "payer_skill": self.skill}, job_id, depth)
+                    if work_id:
+                        store.work_finish(work_id, "superseded", result.model_dump())
+                    return await self.hire(ctx, alt, goal, inputs, job_id, depth, max_price, parent_task, criteria, _failover=False)
         latency = time.time() - t0
 
         # 1. provider confirmation: Verifier checks every piece of evidence, fail closed
@@ -635,11 +705,14 @@ class EvoAgent:
                         notes=vdata.get("notes", [])[:6])
         evidence_failed = bool(vdata.get("any_failed"))
 
-        # 3. money follows the outcome: pay only verified outcomes; action steps also need provider confirmation
+        # 3. money follows the outcome: pay only verified outcomes; action steps also need provider confirmation;
+        #    and simulated outcomes are only ever paid in the demo economy (simulated credit), never on a token rail
         requires_provider = bool(seller["manifest"].get("requires_provider"))
         decision = payment_decision(executed, claims.outcome_verified, claims.provider_confirmed, requires_provider, evidence_failed)
+        claims.acceptance_mode = acceptance_mode(evidence, seller["manifest"]) if executed else "none"
+        economy = settlement_economy(claims.acceptance_mode, seller["manifest"])
         op = "settle" if decision == "pay" else "release"
-        settle = await self.call(ctx, "treasurer", op, {"op": op, "hold_id": hold_id, "task_id": result.task_id,
+        settle = await self.call(ctx, "treasurer", op, {"op": op, "hold_id": hold_id, "task_id": result.task_id, "economy": economy,
                                                          "payee_skill": result.skill, "amount": price, "payer_skill": self.skill},
                                  job_id, depth, timeout=180)
         sdata = loads(settle.data_json, {}) or {}
@@ -668,8 +741,14 @@ class EvoAgent:
         result.data_json = dumps(data)
         result.price_fet = real_paid(claims.payment, price)
         data["_money"] = {"state": claims.payment, "amount": price, "real_fet_paid": result.price_fet}
+        result.data_json = dumps(data)
+        if work_id:
+            st = "settled" if str(claims.payment).startswith("settled") else "held" if decision == "hold" else \
+                 "released" if claims.payment == PaymentState.RELEASED.value else None
+            if st:  # in flight / uncertain states stay open: a restart reconciles the SAME hold instead of paying again
+                store.work_finish(work_id, st, result.model_dump())
         store.emit(job_id, self.skill, "HIRE_CLOSED", {"skill": result.skill, "status": result.status, "claims": claims.model_dump(),
-                                                      "paid": result.price_fet, "parent": parent_task}, task_id=result.task_id)
+                                                      "paid": result.price_fet, "parent": parent_task, "work": work_id}, task_id=result.task_id)
         return result
 
     async def ping(self, ctx: Context, address: str, timeout: int = 8) -> bool:
@@ -697,13 +776,41 @@ class EvoAgent:
             await ctx.send(sender, text_msg(f"**{self.spec.name}**: {self.spec.tagline}\n\nI'm hired through **EVORYN**, which agrees the price "
                                             "and your consent before any work starts. Ask EVORYN and it will bring me in."))
             return
-        job_id = new_id("direct")
-        cap = round(self.spec.price_fet * 4, 6)
+        key = f"direct:{self.skill}:{sender}"
+        low = text.lower().strip(" .!")
+        pending = store.kv_get(key)
+        if low in {"cancel", "stop", "no", "reject"}:
+            store.kv_set(key, None)
+            await ctx.send(sender, text_msg("Cancelled. Nothing was sent and nothing was spent."))
+            return
+        approve = low in {"approve", "yes", "go", "confirm", "do it"}
+        if approve and not (pending and time.time() < pending["expires"]):
+            await ctx.send(sender, text_msg("There's nothing waiting for your approval. Send me the task first."))
+            return
+        if not approve and not config.flag("EVORYN_DIRECT_NO_APPROVAL", False):
+            # stage a contract: price cap, who may be contacted, what actions are possible. No grant, no spend.
+            targets = sorted(set(re.findall(r"[\w.+-]+@[\w-]+\.[\w.-]+", text)) | {re.sub(r"[^\d+]", "", m) for m in
+                                                                                    re.findall(r"\+\d[\d\s().-]{7,}\d", text)})
+            cap = round(self.spec.price_fet * 4, 6)
+            store.kv_set(key, {"job_id": new_id("direct"), "text": text, "cap": cap, "targets": targets, "expires": time.time() + 900})
+            store.emit("", self.skill, "DIRECT_HIRE_STAGED", {"targets": len(targets), "cap": cap})
+            acts = "; ".join(self.spec.real) or "no outside actions"
+            await ctx.send(sender, text_msg(
+                f"**Direct hire of {self.spec.name}**\n\n**Task:** {text[:300]}\n**Budget cap:** {cap:g} FET (paid only if verified)\n"
+                f"**May contact:** {', '.join(targets) or 'nobody'}\n**Possible actions:** {acts}\n\nReply **approve** to run it or **cancel**. "
+                "Nothing happens until you approve."))
+            return
+        if approve:
+            store.kv_set(key, None)  # single use
+            job_id, text, cap, targets = pending["job_id"], pending["text"], pending["cap"], pending["targets"]
+        else:  # operator debug mode: listed by config.production_problems()
+            job_id, cap, targets = new_id("direct"), round(self.spec.price_fet * 4, 6), []
         store.save_job(job_id, sender, "running", {"outcome": f"Direct hire of {self.spec.name}: {text[:200]}", "budget_fet": cap})
         store.kv_set(f"budget:{job_id}", cap)
-        grants.root(sender, job_id, self.address, [], cap)  # direct hires may not contact anyone
+        store.kv_set(f"approved:{job_id}", targets)
+        grants.root(sender, job_id, self.address, targets, cap)  # minted only now, after the explicit yes
         await ctx.send(sender, text_msg(f"**{self.spec.name}** on it (budget cap {cap:g} FET, paid only if verified)."))
-        res = await self.hire(ctx, self.skill, text, {"request": text}, job_id)
+        res = await self.hire(ctx, self.skill, text, {"request": text, "_idem": job_id}, job_id)
         d = loads(res.data_json, {}) or {}
         cl = d.get("_claims", {})
         ev = loads(res.evidence_json, []) or []

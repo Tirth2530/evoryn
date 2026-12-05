@@ -137,7 +137,7 @@ async def voyager_work(wc: WorkContext) -> WorkOutput:
         "Extract a flight itinerary. Only copy values that literally appear in the text.",
         "Return {airline, flight_number, confirmation_code, depart_airport, arrive_airport, depart_local_iso, "
         "passenger, check_in_url}. Text:\n" + text[:8000])
-    evidence.append(Evidence(kind="document", ref=doc_tools.blob_put(text)[:16],
+    evidence.append(Evidence(kind="document", ref=doc_tools.blob_put(text, wc.job_id, wc.agent.skill)[:16],
                              detail={"fields": [k for k, v in itin.items() if v]}))
     airline = itin.get("airline") or p.get("airline") or "the airline"
     res = await wc.hire("scholar", f"How to check in and board {airline} without your phone, ID and boarding pass options",
@@ -337,7 +337,7 @@ async def lexicon_work(wc: WorkContext) -> WorkOutput:
             accepted[f] = v
         else:
             missing.append(f)
-    ev = [Evidence(kind="document", ref=doc_tools.blob_put(full)[:16],
+    ev = [Evidence(kind="document", ref=doc_tools.blob_put(full, wc.job_id, wc.agent.skill)[:16],
                    detail={"source": doc["source"], "accepted": list(accepted), "missing": missing, "injection_flags": len(flags)})]
     required = wc.inputs.get("required") or []
     req_missing = [f for f in required if f in missing]
@@ -407,9 +407,10 @@ async def shield_work(wc: WorkContext) -> WorkOutput:
         "coverage": {k: v.get("value") for k, v in coverage.items()}, "prepared": datetime.utcnow().isoformat() + "Z",
         "checklist": ["Police report number", "Proof of ownership (receipt or carrier record)", "IMEI/serial", "Date, time and place of loss"],
     }
-    path = doc_tools.save_file("claim_packet.json", json.dumps(packet, indent=2))
+    art = doc_tools.artifact_put(wc.job_id, wc.agent.skill, "claim_packet.json", json.dumps(packet, indent=2))
+    path = art["path"]
     claim = sandbox.insurer_file_claim(user_of(wc.job_id), str(packet["policy"] or "unknown"), str(packet["incident"]), [path])
-    ev = [Evidence(kind="document", ref=path, detail={"type": "claim_packet", "sha256": hashlib.sha256(open(path, "rb").read()).hexdigest()}),
+    ev = [Evidence(kind="document", ref=path, detail={"type": "claim_packet", "sha256": art["sha256"], "must_contain": ["checklist"]}),
           Evidence(kind="sandbox_action", ref=claim["claim_id"], simulated=True, detail={"action": "file_claim", "status": claim["status"]})]
     sent = ""
     if p.get("insurer_email") and approved(wc.job_id, p["insurer_email"]):
@@ -576,9 +577,9 @@ async def advocate_work(wc: WorkContext) -> WorkOutput:
         "End with: 'This letter was prepared by EVORYN, an AI agent, and is not legal advice.' No placeholders in brackets.",
         f"Issue: {p.get('issue') or wc.task.goal}\nCounterparty: {p.get('counterparty')}\nAmount: {p.get('amount_usd')}\nFrom: {p.get('user_name') or 'the tenant/customer'}\n"
         f"Research:\n{ld.get('answer', '')[:3000]}\nSources: {[c['url'] for c in ld.get('citations', [])][:5]}", max_tokens=1400)
-    path = doc_tools.save_file("demand_letter.txt", letter)
-    ev = [Evidence(kind="document", ref=path, detail={"type": "demand_letter", "sources": len(ld.get("citations", [])),
-                                                      "sha256": hashlib.sha256(open(path, "rb").read()).hexdigest()})]
+    art = doc_tools.artifact_put(wc.job_id, wc.agent.skill, "demand_letter.txt", letter)
+    path = art["path"]
+    ev = [Evidence(kind="document", ref=path, detail={"type": "demand_letter", "sources": len(ld.get("citations", [])), "sha256": art["sha256"]})]
     sent, status = "", V.DELIVERED.value
     if p.get("counterparty_email") and approved(wc.job_id, p["counterparty_email"]):
         cr = await wc.hire("courier", "Send the demand letter", {"channel": "email", "to": p["counterparty_email"],
@@ -634,37 +635,58 @@ LEDGERLY = AgentSpec(
 
 
 async def booker_work(wc: WorkContext) -> WorkOutput:
+    """Books ONLY inside the intent the user approved: provider account, attendee, window. Never substitutes a demo or
+    other provider for a business the user named unless the user separately approved that substitution."""
+    from .. import intents
     from ..tools import calcom
 
-    p = await params(wc, {"business": "business to book with", "service": "what the appointment is for", "name": "customer's name",
-                          "email": "customer's email for the confirmation", "after": "earliest acceptable time, ISO", "timezone": "IANA timezone"})
     if not calcom.available():
         return not_configured("Bookings", "CALCOM_API_KEY and CALCOM_EVENT_TYPE_ID")
-    event = int(config.env("CALCOM_EVENT_TYPE_ID"))
+    intent = intents.booking(wc.job_id)
+    if not intent:
+        return WorkOutput(status=V.BLOCKED.value, summary="No approved booking terms for this job. EVORYN must show the provider, time window "
+                                                          "and attendee on the contract and get a yes first.")
+    if intents.needs_substitution(intent):
+        return WorkOutput(status=V.BLOCKED.value,
+                          summary=f"requires_provider_connection: {intent['requested_business']} isn't connected to any booking system I can use. "
+                                  f"I did not book anything. I can book with {intent['provider_name']} instead only if you approve that substitution.",
+                          data={"requires_provider_connection": intent["requested_business"], "alternative": intent["provider_name"]})
+    event = int(intent["event_type"])
     target = f"booking:{event}"
     if not approved(wc.job_id, target):
         return needs_approval(target, "book an appointment")
-    if not p.get("email") or not p.get("name"):
+    if not intent.get("attendee") or not intent.get("attendee_name", wc.inputs.get("name")):
         return WorkOutput(status=V.BLOCKED.value, summary="I need the name and email the booking should be under.")
-    tz = p.get("timezone") or "America/Los_Angeles"
+    tz = intent.get("timezone") or "America/Los_Angeles"
     open_slots = await calcom.slots(event, tz=tz)
-    after = str(p.get("after") or "")
-    chosen = next((x for x in open_slots if not after or x >= after), None)
+    rejected = []
+    chosen = None
+    for x in open_slots:
+        ok, why = intents.slot_allowed(intent, x)
+        if ok:
+            chosen = x
+            break
+        rejected.append(why)
     if not chosen:
-        return WorkOutput(status=V.AWAITING_EXTERNAL.value, summary="No open slots in the next 7 days; I'll keep watching.", data={"slots": []})
-    provider = config.env("CALCOM_BUSINESS_NAME") or "the configured Cal.com business (demo account)"
-    b = await external_once(wc.idem, f"book:{event}", lambda: calcom.book(event, chosen, p["name"], p["email"], tz, wc.idem,
-                                                                        notes=f"{p.get('service') or wc.task.goal} (booked by EVORYN)"),
-                            reconcile=lambda: calcom.find_by_idem(wc.idem, p["email"]),
+        return WorkOutput(status=V.AWAITING_EXTERNAL.value, summary="No open slot fits the approved window and your calendar. Nothing was booked; "
+                                                                    "I'll keep watching.", data={"slots": len(open_slots), "rejected": rejected[:5]})
+    provider = intent["provider_name"]
+    name = intent.get("attendee_name") or wc.inputs.get("name") or ""
+    b = await external_once(wc.idem, f"book:{event}", lambda: calcom.book(event, chosen, name, intent["attendee"], tz, wc.idem,
+                                                                        notes=f"{intent.get('service') or wc.task.goal} (booked by EVORYN)"),
+                            reconcile=lambda: calcom.find_by_idem(wc.idem, intent["attendee"], after=intent.get("window_start"),
+                                                                  before=intent.get("window_end")),
                             guard=lambda: approved(wc.job_id, target) and not store.kv_get(f"cancel:{wc.job_id}"))
-    asked = (p.get("business") or "").strip()
-    caveat = f" Note: this is not {asked}; {asked} was not contacted." if asked and asked.lower() not in provider.lower() else ""
-    return WorkOutput(summary=f"Booked {p.get('service') or 'the appointment'} at {provider} for {b.get('start') or chosen} "
+    asked = intent.get("requested_business") or ""
+    caveat = f" You approved booking here instead of {asked}; {asked} was not contacted." if asked and not intents.provider_matches(asked, provider) else ""
+    return WorkOutput(summary=f"Booked {intent.get('service') or 'the appointment'} at {provider} for {b.get('start') or chosen} "
                               f"(Cal.com {b.get('uid')}, status {b.get('status')}).{caveat}",
                       data={"uid": b.get("uid"), "start": b.get("start") or chosen, "status": b.get("status"), "provider": provider,
-                            "requested_business": asked or None, "options_seen": len(open_slots), "recovered": bool(b.get("_reconciled"))},
+                            "requested_business": asked or None, "options_seen": len(open_slots), "recovered": bool(b.get("_reconciled")),
+                            "intent_id": intent["intent_id"]},
                       evidence=[Evidence(kind="booking_confirmed", ref=str(b.get("uid")),
-                                         detail={"event_type": event, "start": b.get("start") or chosen, "attendee": p["email"].lower()})])
+                                         detail={"event_type": event, "start": b.get("start") or chosen, "attendee": intent["attendee"],
+                                                 "intent_id": intent["intent_id"]})])
 
 
 BOOKER = AgentSpec(

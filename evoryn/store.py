@@ -12,7 +12,7 @@ import time
 from typing import Any
 
 from .config import DB_PATH
-from .contracts import PaymentRecord, dumps, new_id
+from .contracts import PaymentRecord, dumps, loads, new_id
 
 _lock = threading.RLock()
 _conn: sqlite3.Connection | None = None
@@ -58,6 +58,14 @@ CREATE TABLE IF NOT EXISTS versions (
 );
 CREATE TABLE IF NOT EXISTS effects (key TEXT PRIMARY KEY, state TEXT, owner TEXT, result TEXT, at REAL);
 CREATE TABLE IF NOT EXISTS evidence_use (ref TEXT PRIMARY KEY, job_id TEXT, at REAL);
+CREATE TABLE IF NOT EXISTS work (work_id TEXT PRIMARY KEY, job_id TEXT, user TEXT, step TEXT, provider TEXT, price REAL, version TEXT,
+    hold_id TEXT UNIQUE, state TEXT, result TEXT, at REAL, updated REAL);
+CREATE TABLE IF NOT EXISTS invoices (reference TEXT PRIMARY KEY, user TEXT, job_id TEXT UNIQUE, amount_atto TEXT, wallet TEXT,
+    expires REAL, state TEXT, tx_hash TEXT, at REAL);
+CREATE TABLE IF NOT EXISTS payment_use (chain TEXT, tx_hash TEXT, msg_index INTEGER, reference TEXT, job_id TEXT, at REAL,
+    PRIMARY KEY (chain, tx_hash, msg_index));
+CREATE TABLE IF NOT EXISTS intents (intent_id TEXT PRIMARY KEY, job_id TEXT, kind TEXT, body TEXT, frozen_at REAL);
+CREATE TABLE IF NOT EXISTS artifacts (sha256 TEXT, job_id TEXT, agent TEXT, path TEXT, name TEXT, at REAL, PRIMARY KEY (sha256, job_id));
 CREATE TABLE IF NOT EXISTS messages (
   id INTEGER PRIMARY KEY AUTOINCREMENT, job_id TEXT, sender TEXT, receiver TEXT, kind TEXT, detail TEXT, at REAL
 );
@@ -488,3 +496,90 @@ def evidence_bind(ref: str, job_id: str) -> str | None:
             return None
         row = c.execute("SELECT job_id FROM evidence_use WHERE ref=?", (ref,)).fetchone()
         return None if row["job_id"] == job_id else row["job_id"]
+
+
+# ---------------------------------------------------------------- economic work (one award = one hold = at most one settlement)
+
+WORK_FINAL = {"settled", "released", "held", "superseded"}
+
+
+def work_award(work_id: str, job_id: str, user: str, step: str, provider: str, price: float, version: str, hold_id: str) -> dict:
+    """Persist the award BEFORE dispatch. A second call for the same work id returns the existing award (and its hold)."""
+    with _lock:
+        c = conn()
+        c.execute("INSERT OR IGNORE INTO work(work_id,job_id,user,step,provider,price,version,hold_id,state,result,at,updated) "
+                  "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", (work_id, job_id, user, step, provider, price, version, hold_id, "awarded", "", time.time(), time.time()))
+        c.commit()
+        r = c.execute("SELECT * FROM work WHERE work_id=?", (work_id,)).fetchone()
+    d = dict(r)
+    d["result"] = loads(d["result"], None) if d["result"] else None
+    return d
+
+
+def work_finish(work_id: str, state: str, result: dict) -> None:
+    """Record the accepted result and the award's final money state in one write (the inbox a restart replays from)."""
+    _x("UPDATE work SET state=?, result=?, updated=? WHERE work_id=?", (state, dumps(result), time.time(), work_id))
+
+
+def work_for_job(job_id: str) -> list[dict]:
+    return [dict(r) for r in _q("SELECT * FROM work WHERE job_id=? ORDER BY at", (job_id,))]
+
+
+# ---------------------------------------------------------------- user fee invoices
+
+def invoice_open(reference: str, user: str, job_id: str, amount_atto: int, wallet: str, ttl: float = 900) -> dict:
+    with _lock:
+        c = conn()
+        c.execute("INSERT OR REPLACE INTO invoices(reference,user,job_id,amount_atto,wallet,expires,state,tx_hash,at) VALUES (?,?,?,?,?,?,?,?,?)",
+                  (reference, user, job_id, str(amount_atto), wallet, time.time() + ttl, "open", "", time.time()))
+        c.commit()
+    return invoice(reference)
+
+
+def invoice(reference: str) -> dict | None:
+    r = _q("SELECT * FROM invoices WHERE reference=?", (reference,))
+    return dict(r[0]) if r else None
+
+
+def invoice_set(reference: str, state: str, tx_hash: str = "") -> None:
+    _x("UPDATE invoices SET state=?, tx_hash=COALESCE(NULLIF(?, ''), tx_hash) WHERE reference=?", (state, tx_hash, reference))
+
+
+def payment_consume(chain: str, tx_hash: str, msg_index: int, reference: str, job_id: str) -> str | None:
+    """UNIQUE(chain, tx_hash, msg_index): returns the job that already consumed this transfer, or None if we got it."""
+    with _lock:
+        c = conn()
+        cur = c.execute("INSERT OR IGNORE INTO payment_use(chain,tx_hash,msg_index,reference,job_id,at) VALUES (?,?,?,?,?,?)",
+                        (chain, tx_hash, msg_index, reference, job_id, time.time()))
+        c.commit()
+        if cur.rowcount == 1:
+            return None
+        row = c.execute("SELECT job_id FROM payment_use WHERE chain=? AND tx_hash=? AND msg_index=?", (chain, tx_hash, msg_index)).fetchone()
+        return row["job_id"]
+
+
+# ---------------------------------------------------------------- approved intents (immutable once frozen)
+
+def intent_insert(intent_id: str, job_id: str, kind: str, body: dict) -> bool:
+    with _lock:
+        c = conn()
+        cur = c.execute("INSERT OR IGNORE INTO intents(intent_id,job_id,kind,body,frozen_at) VALUES (?,?,?,?,?)",
+                        (intent_id, job_id, kind, dumps(body), time.time()))
+        c.commit()
+        return cur.rowcount == 1
+
+
+def intents_for(job_id: str, kind: str | None = None) -> list[dict]:
+    rows = _q("SELECT * FROM intents WHERE job_id=?" + (" AND kind=?" if kind else "") + " ORDER BY frozen_at", (job_id, kind) if kind else (job_id,))
+    return [{"intent_id": r["intent_id"], **loads(r["body"], {})} for r in rows]
+
+
+# ---------------------------------------------------------------- job bound artifacts
+
+def artifact_record(sha256: str, job_id: str, agent: str, path: str, name: str) -> None:
+    _x("INSERT OR IGNORE INTO artifacts(sha256,job_id,agent,path,name,at) VALUES (?,?,?,?,?,?)", (sha256, job_id, agent, path, name, time.time()))
+
+
+def artifact_for(job_id: str, sha_prefix: str) -> dict | None:
+    r = _q("SELECT * FROM artifacts WHERE job_id=? AND sha256 LIKE ?", (job_id, sha_prefix + "%"))
+    return dict(r[0]) if len(r) == 1 else None

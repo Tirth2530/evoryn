@@ -160,3 +160,29 @@ Each issue first reproduced as a failing check on v3 (`docs/V4_RED.txt`, 4/25), 
 9. **Self attested evidence.** computation, test_report and document are recomputed, re-run or re-hashed by the Verifier.
 10. **Production gate.** `config.production_problems()`; `run.py` refuses to publish while any exist. Dashboard masks emails
     and phone numbers in every response.
+
+
+## v5 changes (independent audit of v4)
+
+Red: `docs/V5_RED.txt` (final test file on unchanged v4: 6/38). Green: `docs/V5_GREEN.txt` (38/38).
+
+- **P0-A economic work ids.** `economic_work_id(user, job, step, provider, quote, version)` is persisted in `work` before
+  dispatch and maps to one hold. A restarted step reuses the hold; a settled award replays its recorded result; an unpaid
+  (released) attempt may retry as a new award; a failover to another provider releases the old hold and is a new award.
+  Crash windows tested: after reserve, seller work, verification, broadcast, readback, seller completion, and before the
+  task row write. `treasury.sweep()` turns attempts interrupted mid flight into `settlement_unknown` and reconciles them
+  from the saved tx (it was never called before v5).
+- **P0-B acceptance modes.** simulation / test provider / real provider / computational. The Treasurer records the economy
+  per hold (it can only get stricter) and `choose_rails` gives a demo hold nothing but a simulated credit.
+- **P0-C invoices.** Per job invoice with a unique reference in the memo, exact atto amount, expiry; consumption keyed by
+  (chain, tx hash, message index); unreadable chain keeps the invoice pending and is rechecked on the tick.
+- **P0-D approved intents.** `evoryn/intents.py`. Booking terms shown on the card are frozen at approval; substitution of
+  a named business needs its own yes; the Booker acts only inside the intent (window, calendar conflicts); the Verifier
+  compares readback with the intent.
+- **P0-E entailment and artifacts.** `evoryn/entail.py` (one sentence, units, subject, negation, comparison, year; model
+  judge when configured). Documents count only as job bound artifacts with a full hash recorded at write time.
+- **P0-F direct hire.** The owner's direct hire is staged (cap, contacts, possible actions) and runs only after a second
+  "approve"; no grant is minted before. `EVORYN_DIRECT_NO_APPROVAL` exists for debugging and blocks publishing.
+- **P1.** Paginated, bounded, ambiguity aware booking reconciliation; payment vocabulary (testnet tokens vs Stripe test vs
+  simulated vs revenue); market benchmark with single orchestrator, LLM as agent, fixed team baselines and a misaction
+  metric, with losses reported; `benchmarks/genesis_novel.py` for held out specs (needs a key, not run).

@@ -103,6 +103,8 @@ def production_problems() -> list[str]:
         probs.append("EVORYN_CHAOS (demo sabotage) must be off")
     if env("EVORYN_ALLOW_WEAK_SANDBOX").lower() in {"1", "true", "yes"}:
         probs.append("weak sandbox allowed: generated code would run without isolation")
+    if flag("EVORYN_DIRECT_NO_APPROVAL", False):
+        probs.append("EVORYN_DIRECT_NO_APPROVAL (operator debug: direct hires skip the approval card) must be off")
     k = env("EVORYN_GRANT_KEY")
     if k and len(k) < 32:
         probs.append("EVORYN_GRANT_KEY shorter than 32 characters")

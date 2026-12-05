@@ -1,0 +1,48 @@
+# tests/test_v5.py on v5 (after the fixes)
+
+P0-A. a restarted step never creates a second hold or a second settlement
+  PASS  A crash after_reserve: one booking, one billable hold, at most one settlement  [bookings=1 holds=1 transfers=1 settled=1]
+  PASS  A crash after_work: one booking, one billable hold, at most one settlement  [bookings=1 holds=1 transfers=1 settled=1]
+  PASS  A crash after_verify: one booking, one billable hold, at most one settlement  [bookings=1 holds=1 transfers=1 settled=1]
+  PASS  A crash after_broadcast: one booking, one billable hold, at most one settlement  [bookings=1 holds=1 transfers=1 settled=1]
+  PASS  A crash after_readback: one booking, one billable hold, at most one settlement  [bookings=1 holds=1 transfers=1 settled=1]
+  PASS  A crash after_complete: one booking, one billable hold, at most one settlement  [bookings=1 holds=1 transfers=1 settled=1]
+  PASS  A crash before_update_task: one booking, one billable hold, at most one settlement  [bookings=1 holds=1 transfers=1 settled=1]
+  PASS  A same step hired again after completion replays the recorded result (no new hold)  [replayed=True holds=1]
+  PASS  A interrupted payment is reconciled by chain readback of the saved tx, not paid again  [submitted -> provider_confirmed via ['TX1'] {'stale': 1, 'reconciled': 1, 'still_unknown': 0, 'manual': 0}]
+P0-B. simulated evidence can't trigger a real rail settlement
+  PASS  B Shield with only simulated insurer evidence: zero real settlement calls  [real transfers=0 payment=settled_simulated]
+  PASS  B Treasurer restricts a simulation-verified hold to the demo economy  [rails=['ledger_sim']]
+  PASS  B deterministic computational artifact is paid exactly as its contract says  [transfers=1 mode=computational_verified payment=settled_onchain]
+P0-C. one on chain payment can start at most one job
+  PASS  C one transaction offered for two approved jobs starts only one  [started=['jC1']]
+  PASS  C one transfer whose memo names two invoices still pays for only one job  [started=['jC3']]
+  PASS  C wrong memo starts nothing  [started=[]]
+  PASS  C wrong invoice starts nothing  [started=[]]
+  PASS  C wrong amount starts nothing  [started=[]]
+  PASS  C wrong recipient starts nothing  [started=[]]
+  PASS  C chain query failure keeps the payment pending (no cancel, no 'retry' that invites a second charge)  [started=[] cancelled=False told_to_retry=False]
+P0-D. bookings must match the user approved booking intent
+  PASS  D 'Joe's Garage' request books nothing on the demo account without explicit substitution approval  [bookings made=0 status=blocked: requires_provider_connection: Joe's Garage isn't connected to any booking system I can use. I did not book anything. I c]
+  PASS  D readback for another time than approved fails, even if the agent's claim matches  [failed: 2026-12-12T17:00:00.000Z is outside the approved window 2026-12-08T00:00:00Z .. 2026-12-10T00:00:00Z]
+  PASS  D readback for another attendee than approved fails, even if the agent's claim matches  [failed: attendee is not the person the user approved]
+  PASS  D booking inside the approved intent is made and confirmed  [bookings=1 confirmed: Cal.com booking srv_1 accepted for 2026-12-08T17:00:00.000Z, matching the approved intent]
+  PASS  D the only open slot conflicts with the user's calendar: nothing is booked  [bookings=0 status=awaiting_external: No open slot fits the approved window and your calendar. Nothing was booked; I'll keep watching.]
+P0-E. co-occurrence is not support; existing files are not deliverables
+  PASS  E auditor's wrong subject spread is not verified  [unconfirmed: no source sentence states an attached claim (no sentence contains the claim)]
+  PASS  E wrong subject in one sentence is not verified  [unconfirmed: no source sentence states an attached claim (passage is about something else (subject ['brake', 'pads'] matched []))]
+  PASS  E negation is not verified  [unconfirmed: no source sentence states an attached claim (passage negates the statement)]
+  PASS  E OCR noise is not verified  [unconfirmed: no source sentence states an attached claim (no sentence contains the claim)]
+  PASS  E wrong units is not verified  [unconfirmed: no source sentence states an attached claim (figure 350 usd not stated with that unit)]
+  PASS  E reversed comparison is not verified  [unconfirmed: no source sentence states an attached claim (passage states the opposite comparison)]
+  PASS  E misleading date is not verified  [unconfirmed: no source sentence states an attached claim (year 2026 not stated (passage says 2019))]
+  PASS  E a passage that states the claim is verified, with the passage recorded  [confirmed: rules: one sentence states it (no entailment model configured): "Brake pads typically cost $350 to $650 per axle, averaging about $480."]
+  PASS  E an arbitrary existing file with no hash can't satisfy a document deliverable  [unconfirmed: document has no full content hash: existence of a file proves nothing]
+  PASS  E a job bound artifact verifies for its job and not for another  [own job confirmed; other job failed: not an artifact of this job (no write record for this job and hash)]
+P0-F. the owner's direct hire stages a contract and waits for a second yes
+  PASS  F owner request with an external side effect: no provider call and no spend until a second explicit approval  [before approval hires=0; after approval hires=1]
+  PASS  F a cancelled staged direct hire can't be approved later  [hires=0]
+P1. booking reconciliation pages through results and refuses to guess
+  PASS  P1 our booking on page 3 of 250 is found  [found={'uid': 'u237', 'status': 'accepted', 'start': None}]
+  PASS  P1 two bookings with our key: reconciliation refuses to guess  [2 bookings carry this EVORYN key: ['x1', 'x2']]
+38/38 v5 checks passed

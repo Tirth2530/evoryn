@@ -1,31 +1,41 @@
-# Hero mission: "get my car's brakes looked at this week"
+# Missions: what is a smoke test and what is the flagship
 
-The one outcome we demo end to end, chosen because every step has a real provider action and an end state someone other
-than the agent can check.
+## Mission 0: infrastructure smoke test (brakes)
 
-**Buyer.** A busy person (student, shift worker) who knows the job needs doing, keeps putting it off, and would pay a few
-dollars to never think about it again. Today's alternative is 30 to 60 minutes of searching, comparing quotes and phone
-tag, or simply not doing it.
+"Get my brakes looked at this week." Useful for proving the plumbing: market, consent, a Cal.com booking with
+readback, payment protocol, receipts. **It is not the hireability claim.** The only booking we can make is on the team's
+own Cal.com demo account. If the user names a shop (in the demo: Valley Brake & Tire), EVORYN books nothing there and
+says so; booking on the demo account happens only after a separate "book demo instead" approval (test_v5 P0-D,
+Mission A). The Verifier checks the Cal.com readback against the frozen approved intent, not the agent's claim.
 
-**Contract EVORYN writes.** Find a fair price for brake pads in the user's area, book a slot this week that fits their
-calendar, and confirm it by email. Budget cap agreed up front; specialists are paid only for verified work.
+## Flagship proposal: "Get my security deposit back"
 
-**Measurable final state.**
-1. A Cal.com booking exists with status `accepted`, on the configured event type, for the user's email, at the agreed
-   instant. The Verifier reads it back from Cal.com itself.
-2. A confirmation email with EVORYN's deterministic Message-ID is in the Sent folder (IMAP readback).
-3. The price claim is backed by a page that states the figures together.
-4. Money: the summary shows real FET paid separately from Stripe test charges and simulated credits.
+Chosen because every core action is one we can actually perform and verify today, and the stakes are real money.
 
-**Real provider action, honestly labeled.** The booking is made on the team's own Cal.com demo account
-(`CALCOM_BUSINESS_NAME`, e.g. "EVORYN Demo Garage (team test account)"). We do not have an API agreement with any real
-garage, so EVORYN says so: if the user asked for "Joe's Garage", the reply reads *"Booked brakes at EVORYN Demo Garage
-(team test account) ... Note: this is not Joe's Garage; Joe's Garage was not contacted."* Swapping in a real shop is a
-config change (their Cal.com event type id), not a code change.
+**Buyer.** Renters who moved out and haven't received their deposit (students at SJSU are a dense example). Typical
+amount $800 to $3,000. Today's alternatives: do nothing, or spend hours finding the statute, writing a letter, tracking
+deadlines, preparing small claims. A free chatbot can draft a letter; it can't send it from your mailbox, watch for the
+reply, hold the statutory deadline, and escalate with a dated record.
 
-**Failure handling shown in the demo.** If the booking response is lost, a restart reconciles by the `evoryn_idem`
-metadata instead of double booking (test_v4 #6). If the booking lands on the wrong event, attendee or time, the Verifier
-fails it and nobody is paid (test_v4 #5).
+**Dependent, separately verifiable outcomes.**
+1. The governing rule with a passage that states it (California Civil Code 1950.5, 21 days), verified by entailment.
+2. A demand letter as a job bound artifact (hash recorded at write time).
+3. The letter sent from the user's own mailbox to the landlord address the user approved (Sent folder readback by Message-ID).
+4. A reply detected in the user's inbox (IMAP readback) or the deadline passing (calendar reminder ICS).
+5. If no reply: a small claims packet (artifact) and a reminder. Final state "deposit returned" is confirmed by the user, and
+   is reported as user confirmed, not provider confirmed.
 
-**Status.** Runs end to end against faked providers in `demos/missions.py` (Mission A). Not yet run against live
-Cal.com, Gmail or Dorado: that needs the keys and domain allowlist listed in RUNBOOK.md.
+**Buyer gate status (honest).**
+
+| Gate | Status |
+|---|---|
+| Distinct buyer and reason to delegate authority | written above |
+| Five interviews about a past incident (workaround, dollars and hours lost) | **not done**: needs Tirth (cannot be done by the agent) |
+| One real provider confirmed primary outcome | **blocked on keys**: Gmail app password + allowlisted network for a real send to a consenting test landlord address |
+| Measured value per job with a transparent fee | **not done**: needs real runs |
+| Unseen adversarial goal from someone who didn't author the workflow | **not done**: needs a teammate or judge |
+
+## Counter demo (already automated)
+
+Unauthorized provider switch, tampered receipt, reused payment, simulated work offered for real money: each is refused
+(test_v5 P0-B, P0-C, P0-D, P0-E, and Mission C).

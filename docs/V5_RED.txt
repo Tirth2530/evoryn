@@ -1,0 +1,48 @@
+# tests/test_v5.py (final version) run against unchanged v4, commit 155f79a, before any v5 fix
+
+P0-A. a restarted step never creates a second hold or a second settlement
+  FAIL  A crash after_reserve: one booking, one billable hold, at most one settlement  [bookings=1 holds=3 transfers=2 settled=2]
+  FAIL  A crash after_work: one booking, one billable hold, at most one settlement  [bookings=1 holds=3 transfers=2 settled=2]
+  FAIL  A crash after_verify: one booking, one billable hold, at most one settlement  [bookings=1 holds=3 transfers=2 settled=2]
+  FAIL  A crash after_broadcast: one booking, one billable hold, at most one settlement  [bookings=1 holds=3 transfers=3 settled=3]
+  FAIL  A crash after_readback: one booking, one billable hold, at most one settlement  [bookings=1 holds=3 transfers=3 settled=3]
+  FAIL  A crash after_complete: one booking, one billable hold, at most one settlement  [bookings=1 holds=3 transfers=3 settled=3]
+  FAIL  A crash before_update_task: one booking, one billable hold, at most one settlement  [bookings=1 holds=3 transfers=3 settled=3]
+  FAIL  A same step hired again after completion replays the recorded result (no new hold)  [replayed=None holds=2]
+  FAIL  A interrupted payment is reconciled by chain readback of the saved tx, not paid again  [AttributeError: module 'evoryn.treasury' has no attribute 'sweep']
+P0-B. simulated evidence can't trigger a real rail settlement
+  FAIL  B Shield with only simulated insurer evidence: zero real settlement calls  [real transfers=1 payment=settled_onchain]
+  FAIL  B Treasurer restricts a simulation-verified hold to the demo economy  [AttributeError: module 'evoryn.agents.infra' has no attribute 'choose_rails']
+  FAIL  B deterministic computational artifact is paid exactly as its contract says  [transfers=1 mode=None payment=settled_onchain]
+P0-C. one on chain payment can start at most one job
+  FAIL  C one transaction offered for two approved jobs starts only one  [started=['jC1', 'jC2']]
+  FAIL  C one transfer whose memo names two invoices still pays for only one job  [started=['jC3', 'jC4']]
+  FAIL  C wrong memo starts nothing  [started=['jC_memo']]
+  PASS  C wrong invoice starts nothing  [started=[]]
+  PASS  C wrong amount starts nothing  [started=[]]
+  PASS  C wrong recipient starts nothing  [started=[]]
+  FAIL  C chain query failure keeps the payment pending (no cancel, no 'retry' that invites a second charge)  [started=[] cancelled=True told_to_retry=True]
+P0-D. bookings must match the user approved booking intent
+  FAIL  D 'Joe's Garage' request books nothing on the demo account without explicit substitution approval  [bookings made=1 status=delivered: Booked brakes at EVORYN Demo Garage (team test account) for 2026-12-08T17:00:00.000Z (Cal.com srv_1, status accepted). N]
+  FAIL  D readback for another time than approved fails, even if the agent's claim matches  [ImportError: cannot import name 'intents' from 'evoryn' (/tmp/v4wt/evoryn/__init__.py)]
+  FAIL  D readback for another attendee than approved fails, even if the agent's claim matches  [ImportError: cannot import name 'intents' from 'evoryn' (/tmp/v4wt/evoryn/__init__.py)]
+  FAIL  D booking inside the approved intent is made and confirmed  [ImportError: cannot import name 'intents' from 'evoryn' (/tmp/v4wt/evoryn/__init__.py)]
+  FAIL  D the only open slot conflicts with the user's calendar: nothing is booked  [ImportError: cannot import name 'intents' from 'evoryn' (/tmp/v4wt/evoryn/__init__.py)]
+P0-E. co-occurrence is not support; existing files are not deliverables
+  FAIL  E auditor's wrong subject spread is not verified  [confirmed: page states the claim (350, 650, 480 together)]
+  FAIL  E wrong subject in one sentence is not verified  [confirmed: page states the claim (350, 650, 480 together)]
+  FAIL  E negation is not verified  [confirmed: page states the claim (350, 650, 480 together)]
+  PASS  E OCR noise is not verified  [unconfirmed: page loads but does not state any attached claim together (['350', '650', '480'])]
+  FAIL  E wrong units is not verified  [confirmed: page states the claim (350, 650, 480 together)]
+  FAIL  E reversed comparison is not verified  [confirmed: page states the claim (2026, 480 together)]
+  PASS  E misleading date is not verified  [unconfirmed: page loads but does not state any attached claim together (['2026', '480'])]
+  PASS  E a passage that states the claim is verified, with the passage recorded  [confirmed: page states the claim (350, 650, 480 together)]
+  FAIL  E an arbitrary existing file with no hash can't satisfy a document deliverable  [confirmed: artifact present (existence only)]
+  FAIL  E a job bound artifact verifies for its job and not for another  [AttributeError: module 'evoryn.tools.doc_tools' has no attribute 'artifact_put']
+P0-F. the owner's direct hire stages a contract and waits for a second yes
+  FAIL  F owner request with an external side effect: no provider call and no spend until a second explicit approval  [before approval hires=some; after approval hires=2]
+  FAIL  F a cancelled staged direct hire can't be approved later  [hires=3]
+P1. booking reconciliation pages through results and refuses to guess
+  FAIL  P1 our booking on page 3 of 250 is found  [found=None]
+  FAIL  P1 two bookings with our key: reconciliation refuses to guess  [returned a guess]
+6/38 v5 checks passed

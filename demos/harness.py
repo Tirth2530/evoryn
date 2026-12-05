@@ -116,7 +116,7 @@ async def fake_get_booking(uid):
     return BOOKINGS.get(uid, {"status": "not_found"})
 
 
-async def fake_find_by_idem(idem, email=None):
+async def fake_find_by_idem(idem, email=None, **kw):
     return next(({"uid": b["uid"], "status": b["status"], "start": b["start"]} for b in BOOKINGS.values()
                  if b["metadata"]["evoryn_idem"] == idem[:40]), None)
 
@@ -167,6 +167,8 @@ BUILDER_CALLS = {"n": 0}
 
 
 async def fake_json(system: str, user: str, **kw):
+    if system.startswith("ENTAILMENT JUDGE"):  # fake model: only ever sees passages that already passed the rules
+        return {"verdict": "entailed", "reason": "offline fake judge"}
     if "OUTCOME CONTRACT" in system:
         return PLANS.pop(0) if PLANS else {"type": "chat", "reply": "Hi, I'm EVORYN."}
     if "Map the user's reply" in system:
@@ -241,12 +243,18 @@ def now():
     return datetime.now(timezone.utc)
 
 
+SUBSTITUTE = {"on": False}  # does this scripted user explicitly approve booking with the demo account instead?
+
+
 @proto.on_message(ChatMessage)
 async def on_msg(ctx: Context, sender: str, msg: ChatMessage):
     await ctx.send(sender, ChatAcknowledgement(timestamp=now(), acknowledged_msg_id=msg.msg_id))
     for c in msg.content:
         if isinstance(c, TextContent):
             LOG.append(f"[{ctx.agent.name[-3:]}] " + c.text[:260].replace("\n", " | "))
+            if SUBSTITUTE["on"] and "book demo instead" in c.text:
+                await ctx.send(sender, ChatMessage(timestamp=now(), msg_id=uuid4(), content=[TextContent(text="book demo instead")]))
+                return  # the separate yes first; the re-sent contract is approved after
         if isinstance(c, MetadataContent):
             card = extract_card(c)
             if not card:

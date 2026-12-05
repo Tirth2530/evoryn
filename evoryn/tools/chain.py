@@ -94,20 +94,29 @@ def _sends(raw) -> list[dict]:
 
 
 def match_send(sends: list[dict], to: str, amount_atto: int, denom: str, sender: str | None = None) -> tuple[bool, str]:
-    hits = [s for s in sends if s["to"] == to and s["coins"] == [(denom, amount_atto)] and (sender is None or s["from"] == sender)]
+    ok, note, _ = match_send_at(sends, to, amount_atto, denom, sender)
+    return ok, note
+
+
+def match_send_at(sends: list[dict], to: str, amount_atto: int, denom: str, sender: str | None = None) -> tuple[bool, str, int]:
+    hits = [i for i, s in enumerate(sends) if s["to"] == to and s["coins"] == [(denom, amount_atto)] and (sender is None or s["from"] == sender)]
     if len(hits) == 1:
-        return True, "exact match"
+        return True, "exact match", hits[0]
     if not hits:
         seen = "; ".join(f"{s['from'][:12]}->{s['to'][:12]} {s['coins']}" for s in sends) or "no MsgSend"
-        return False, f"no send of exactly {amount_atto}{denom} to {to[:14]}" + (f" from {sender[:14]}" if sender else "") + f" (saw {seen})"
-    return False, "ambiguous: several matching sends"
+        return False, f"no send of exactly {amount_atto}{denom} to {to[:14]}" + (f" from {sender[:14]}" if sender else "") + f" (saw {seen})", -1
+    return False, "ambiguous: several matching sends", -1
 
 
 async def verify_transfer(tx_hash: str, to_address: str, amount_fet, sender: str | None = None,
                           memo_contains: str | None = None) -> tuple[bool, str]:
-    """Exact, independent check against the chain: tx succeeded, exactly one MsgSend of EXACTLY the amount in
-    integer atto units and the right denom, to the right recipient, from the expected sender, bound to the hold
-    via the memo. Never trusts a CommitPayment message on its own."""
+    r = await find_transfer(tx_hash, to_address, amount_fet, sender, memo_contains)
+    return r["ok"], r["note"]
+
+
+async def find_transfer(tx_hash: str, to_address: str, amount_fet, sender: str | None = None,
+                        memo_contains: str | None = None, min_confirmations: int = 0) -> dict:
+    """{ok, note, index, unknown}. unknown=True means we could not read the chain: NOT evidence that nothing moved."""
     from cosmpy.protos.cosmos.tx.v1beta1.service_pb2 import GetTxRequest
 
     from ..money import to_atto as atto
@@ -118,15 +127,24 @@ async def verify_transfer(tx_hash: str, to_address: str, amount_fet, sender: str
     try:
         raw = await asyncio.wait_for(asyncio.to_thread(_q), 30)
     except Exception as e:
-        return False, f"tx not found on chain: {type(e).__name__}"
+        missing = "NotFound" in type(e).__name__ or "not found" in str(e).lower()
+        return {"ok": False, "index": -1, "unknown": not missing,
+                "note": ("tx not found on chain" if missing else f"chain unreadable: {type(e).__name__}")}
     if raw.tx_response.code != 0:
-        return False, f"tx failed with code {raw.tx_response.code}"
-    ok, note = match_send(_sends(raw), to_address, atto(amount_fet), config.FET_DENOM, sender)
+        return {"ok": False, "index": -1, "unknown": False, "note": f"tx failed with code {raw.tx_response.code}"}
+    ok, note, idx = match_send_at(_sends(raw), to_address, atto(amount_fet), config.FET_DENOM, sender)
     if not ok:
-        return False, note
+        return {"ok": False, "index": -1, "unknown": False, "note": note}
     if memo_contains and memo_contains not in (raw.tx.body.memo or ""):
-        return False, "transfer is not bound to this payment (memo mismatch)"
-    return True, f"exact transfer on chain at height {raw.tx_response.height}"
+        return {"ok": False, "index": -1, "unknown": False, "note": "transfer is not bound to this payment (memo mismatch)"}
+    if min_confirmations:
+        try:
+            tip = await asyncio.to_thread(lambda: ledger().query_height())
+            if tip - raw.tx_response.height < min_confirmations:
+                return {"ok": False, "index": idx, "unknown": True, "note": f"only {tip - raw.tx_response.height} confirmations"}
+        except Exception:
+            pass
+    return {"ok": True, "index": idx, "unknown": False, "note": f"exact transfer on chain at height {raw.tx_response.height}"}
 
 
 def sim_tx(payer: str, payee: str, amount: float, task_id: str) -> str:

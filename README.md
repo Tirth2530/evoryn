@@ -77,7 +77,7 @@ Publishing to Agentverse is **off** until you set `EVORYN_PUBLISH=true` with `AG
 
 ## Hero mission
 
-See [docs/HERO_MISSION.md](docs/HERO_MISSION.md): book a brake job this week with a verified Cal.com booking, a confirmation email and an honest provider label.
+See [docs/HERO_MISSION.md](docs/HERO_MISSION.md). The brakes booking is Mission 0, a smoke test on the team's Cal.com demo account. The proposed flagship is getting a renter's security deposit back; its buyer gate is not yet passed.
 
 ## Tests and demo missions
 
@@ -85,6 +85,7 @@ See [docs/HERO_MISSION.md](docs/HERO_MISSION.md): book a brake job this week wit
 python tests/test_p0.py           # 45 audit regression checks: grants, payments, proofs, idempotency, graphs, isolation
 python tests/test_v2.py           # 42 acceptance checks: runtime, verification, market, payments, Genesis, memory, dashboard
 python tests/test_adversarial.py  # 30 checks: sandbox escapes, injection, consent, budget, card schemas
+python tests/test_v5.py           # 38 checks from the v4 audit: crash windows, simulated vs real money, invoices, approved intents, entailment, direct hire
 python tests/test_v4.py           # 25 checks from the v3 audit: exact transfers, claim support, mailbox readback, direct hire, bookings, money
 python demos/missions.py          # Missions A, B, C + assistant, end to end with a simulated ASI:One user
 ```

@@ -105,3 +105,21 @@ def final_state(rail: str, provider_confirmed: bool) -> str:
     if not provider_confirmed:
         return "settlement_unknown"
     return {"fet_testnet": "settled_onchain", "stripe_test": "settled_test"}.get(rail, "settlement_unknown")
+
+
+async def sweep(stale_s: float = 600, verify_fet=None, stripe_replay=None) -> dict:
+    """Run periodically. An attempt left in submitting/submitted by a crashed process is NOT assumed to have sent
+    nothing: it becomes settlement_unknown and is reconciled from the saved provider reference (chain readback, or a
+    Stripe replay with the same idempotency key). Only a confirmed readback moves it forward."""
+    import time as _t
+
+    out = {"stale": 0, "reconciled": 0, "still_unknown": 0, "manual": 0}
+    for p in store.payments():
+        if p["state"] in {"submitting", "submitted"} and _t.time() - float(p.get("at") or 0) > stale_s:
+            if _set(p["task_id"], ("submitting", "submitted"), "settlement_unknown", note="attempt interrupted (process restart); reconciling"):
+                out["stale"] += 1
+    for p in store.payments():
+        if p["state"] == "settlement_unknown":
+            st = await reconcile(p["task_id"], verify_fet=verify_fet, stripe_replay=stripe_replay)
+            out["reconciled" if st == "provider_confirmed" else "manual" if st == "manual_reconciliation" else "still_unknown"] += 1
+    return out

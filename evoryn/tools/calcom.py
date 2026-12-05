@@ -71,15 +71,37 @@ async def get_booking(uid: str) -> dict:
     return d[0] if isinstance(d, list) else d
 
 
-async def find_by_idem(idem: str, email: str | None = None) -> dict | None:
-    """Reconciliation after a lost response: find the booking we already made by its EVORYN metadata."""
-    params = {"take": 100}
+async def find_by_idem(idem: str, email: str | None = None, after: str | None = None, before: str | None = None,
+                       page_size: int = 100, max_pages: int = 20) -> dict | None:
+    """Reconciliation after a lost response: find the booking we already made by its EVORYN metadata. Pages through
+    every result (bounded by attendee and time window). Exactly one match -> that booking; none -> None; several ->
+    raises AmbiguousBooking, because guessing which one is ours could double book or cancel the wrong one."""
+    params = {"take": page_size}
     if email:
         params["attendeeEmail"] = email
+    if after:
+        params["afterStart"] = after
+    if before:
+        params["beforeEnd"] = before
+    hits = []
     async with httpx.AsyncClient(timeout=20) as c:
-        r = await c.get(f"{API}/bookings", params=params, headers=_h(V_BOOKINGS))
-    r.raise_for_status()
-    for b in r.json().get("data") or []:
-        if (b.get("metadata") or {}).get("evoryn_idem") == idem[:40]:
-            return {"uid": b.get("uid"), "status": b.get("status"), "start": b.get("start")}
-    return None
+        for page in range(max_pages):
+            r = await c.get(f"{API}/bookings", params={**params, "skip": page * page_size}, headers=_h(V_BOOKINGS))
+            r.raise_for_status()
+            data = r.json().get("data") or []
+            hits += [b for b in data if (b.get("metadata") or {}).get("evoryn_idem") == idem[:40]]
+            if len(data) < page_size:
+                break
+        else:
+            raise AmbiguousBooking(f"more than {max_pages * page_size} bookings in range; narrow the window to reconcile")
+    live = [b for b in hits if str(b.get("status", "")).lower() not in {"cancelled", "rejected"}] or hits
+    if len(live) > 1:
+        raise AmbiguousBooking(f"{len(live)} bookings carry this EVORYN key: {[b.get('uid') for b in live]}")
+    if not live:
+        return None
+    b = live[0]
+    return {"uid": b.get("uid"), "status": b.get("status"), "start": b.get("start")}
+
+
+class AmbiguousBooking(RuntimeError):
+    pass

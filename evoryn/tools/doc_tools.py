@@ -83,16 +83,40 @@ BLOBS = FILES / "blobs"
 BLOBS.mkdir(parents=True, exist_ok=True)
 
 
-def blob_put(content: str | bytes) -> str:
-    """Content addressed store so the Verifier can re-hash what an agent says it read."""
+def blob_put(content: str | bytes, job_id: str = "", agent: str = "") -> str:
+    """Content addressed store so the Verifier can re-hash what an agent says it read. With a job id the blob is also
+    recorded as that job's artifact (the only way a bare hash can count as a deliverable)."""
     import hashlib
+
+    from .. import store
 
     data = content.encode() if isinstance(content, str) else content
     sha = hashlib.sha256(data).hexdigest()
     p = BLOBS / sha
     if not p.exists():
         p.write_bytes(data)
+    if job_id:
+        store.artifact_record(sha, job_id, agent, str(p), "blob")
     return sha
+
+
+ARTIFACTS = FILES / "jobs"
+
+
+def artifact_put(job_id: str, agent: str, name: str, content: str | bytes) -> dict:
+    """Write a deliverable into the job's own artifact folder and record (sha256, job, agent, path) at write time."""
+    import hashlib
+
+    from .. import store
+
+    data = content.encode() if isinstance(content, str) else content
+    sha = hashlib.sha256(data).hexdigest()
+    folder = ARTIFACTS / re.sub(r"[^\w-]", "_", job_id)
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"{sha[:12]}_{re.sub(r'[^\w.-]', '_', name)}"
+    path.write_bytes(data)
+    store.artifact_record(sha, job_id, agent, str(path), name)
+    return {"path": str(path), "sha256": sha}
 
 
 def blob_get(ref: str) -> bytes | None:

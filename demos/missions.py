@@ -44,6 +44,9 @@ async def mission_a():
          "inputs": {"counterparty": "Midas", "counterparty_email": "service@midas-sj.example", "item": "front brake pads and rotors",
                     "current_usd": 780, "location": "San Jose"}, "external_action": "email service@midas-sj.example"},
     ]))
+    from harness import SUBSTITUTE
+
+    SUBSTITUTE["on"] = True  # the user explicitly accepts the team demo account in place of Valley Brake & Tire
     await say("Midas quoted me $780 for front brakes in San Jose. Is that fair? Email them at service@midas-sj.example and push for a fair price, "
               "and book me the earliest slot at a fairly priced shop. I'm Tirth, tirth@example.com")
     j = last_job()
@@ -66,6 +69,9 @@ async def mission_a():
     check("COMPLETED OUTCOME: booking accepted per Cal.com readback, outcome verified, paid",
           book["status"] == "verified" and bc.get("provider_confirmed") and bc.get("outcome_verified") and str(bc.get("payment")).startswith("settled"),
           f"{book['status']} {bc}")
+    SUBSTITUTE["on"] = False
+    check("substitution to the demo account was approved separately, before any booking",
+          "SUBSTITUTION_APPROVED" in t and t.index("SUBSTITUTION_APPROVED") < t.index("CONTRACT_APPROVED"))
     check("booking receipt came from the provider readback, not the agent's output",
           any(e["type"] == "EVIDENCE_CHECKED" and any("Cal.com booking" in n for n in e["detail"]["notes"]) for e in events(j["job_id"])))
     print("   job:", j["job_id"], j["status"], "| spend:", {k: v for k, v in sp.items() if v})
@@ -178,6 +184,9 @@ async def direct_hire():
     await asyncio.sleep(2)
     check("stranger's direct hire did no work", len([j for j in store.list_jobs(500) if j["job_id"].startswith("direct")]) == before)
     await user._build_context().send(scholar, ChatMessage(timestamp=datetime.now(timezone.utc), msg_id=uuid4(), content=[TextContent(text="California deposit deadline")]))
+    await asyncio.sleep(2)
+    check("operator's direct hire is only staged until approved", len([j for j in store.list_jobs(500) if j["job_id"].startswith("direct")]) == before)
+    await user._build_context().send(scholar, ChatMessage(timestamp=datetime.now(timezone.utc), msg_id=uuid4(), content=[TextContent(text="approve")]))
     await asyncio.sleep(8)
     dj = [j for j in store.list_jobs(500) if j["job_id"].startswith("direct")]
     check("operator's direct hire ran", len(dj) == before + 1)

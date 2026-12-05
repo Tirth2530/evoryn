@@ -30,7 +30,7 @@ from uagents_core.contrib.protocols.chat.cards import (
 )
 from uagents_core.contrib.protocols.payment import CancelPayment, CommitPayment, CompletePayment, Funds, RequestPayment
 
-from .. import cards, config, grants, llm, memory, store
+from .. import cards, config, grants, intents, llm, memory, store
 from ..base import AgentSpec, EvoAgent, WorkContext, WorkOutput, text_msg
 from ..contracts import JobStatus, OutcomeContract, TaskStatus, dumps, loads, new_id
 from ..outcome import judge
@@ -70,13 +70,14 @@ Return JSON: {"type":"task","outcome":str,"success_criteria":[{"description":str
 def summarize_money(rows: list[dict]) -> dict:
     """Mutually exclusive money buckets. Simulated credits and Stripe test charges are never 'paid'."""
     out = {"real_fet_paid": 0.0, "paid_count": 0, "stripe_test_charges": 0.0, "simulated_credits": 0.0, "pending_or_uncertain": 0.0,
-           "released_unpaid": 0.0}
+           "released_unpaid": 0.0, "test_token_transferred": 0.0, "mainnet_token_transferred": 0.0, "customer_revenue_usd": 0.0}
     for r in rows:
         st = str((r.get("claims") or {}).get("payment", ""))
         amt = float(r.get("amount", r.get("price", 0)) or 0)
         if st == "settled_onchain":
-            out["real_fet_paid"] += amt
+            out["real_fet_paid"] += amt  # an on chain transfer confirmed by readback (see the network split below)
             out["paid_count"] += 1
+            out["test_token_transferred" if config.NETWORK == "testnet" else "mainnet_token_transferred"] += amt
         elif st == "settled_test":
             out["stripe_test_charges"] += amt
         elif st == "settled_simulated":
@@ -174,19 +175,59 @@ class EvorynCore(EvoAgent):
     # ------------------------------------------------------------------ user payments (AgentPaymentProtocol, EVORYN as seller)
 
     async def on_external_commit(self, ctx: Context, sender: str, msg: CommitPayment):
+        """User fee. The transfer must match ONE open invoice exactly (this user, this job, exact amount in atto, our
+        wallet, invoice reference in the memo, not expired) and its (chain, tx, message index) may be consumed once.
+        A chain we can't read is uncertainty, not failure: nothing starts, nothing is cancelled, no second charge."""
+        inv = store.invoice(msg.reference or "")
         sess = store.get_session(sender)
-        job_id = sess.get("job_id")
-        if sess.get("stage") != "payment" or msg.reference != job_id:
-            await ctx.send(sender, CancelPayment(transaction_id=msg.transaction_id, reason="no open invoice for this payment"))
+        problems = []
+        if not inv:
+            problems.append("no such invoice")
+        else:
+            if inv["user"] != sender:
+                problems.append("invoice belongs to someone else")
+            if sess.get("stage") != "payment" or sess.get("job_id") != inv["job_id"]:
+                problems.append("invoice is not for your open contract")
+            if inv["state"] not in {"open", "pending_readback"}:
+                problems.append(f"invoice already {inv['state']}")
+            if time.time() > float(inv["expires"]) and inv["state"] == "open":
+                problems.append("invoice expired")
+            if msg.recipient and msg.recipient != inv["wallet"]:
+                problems.append("wrong recipient")
+        if problems:
+            store.emit(inv["job_id"] if inv else "", "evoryn", "USER_PAYMENT_REJECTED", {"tx": msg.transaction_id[:24], "problems": problems})
+            await ctx.send(sender, CancelPayment(transaction_id=msg.transaction_id, reason="; ".join(problems)))
             return
-        ok, note = await chain.verify_transfer(msg.transaction_id, str(self.wallet.address()), float(msg.funds.amount))
-        store.emit(job_id, "evoryn", "USER_PAYMENT_COMMITTED", {"tx": msg.transaction_id, "verified": ok, "note": note})
-        if not ok:
-            await ctx.send(sender, CancelPayment(transaction_id=msg.transaction_id, reason=note))
-            await ctx.send(sender, text_msg(f"I couldn't verify that payment on chain ({note}). Nothing started; you can retry."))
+        await self._settle_invoice(ctx, sender, inv, msg.transaction_id)
+
+    async def _settle_invoice(self, ctx: Context, sender: str, inv: dict, tx: str):
+        from .. import money
+
+        job_id, ref = inv["job_id"], inv["reference"]
+        r = await chain.find_transfer(tx, inv["wallet"], money.from_atto(int(inv["amount_atto"])), memo_contains=ref)
+        store.emit(job_id, "evoryn", "USER_PAYMENT_COMMITTED", {"tx": tx[:24], "verified": r["ok"], "note": r["note"], "unknown": r["unknown"]})
+        if r["unknown"]:
+            store.invoice_set(ref, "pending_readback", tx)
+            await ctx.send(sender, text_msg("I can't read the chain right now, so I can't confirm your payment yet. It's recorded against this "
+                                            "invoice and I'll check again automatically. **Please don't pay again.** Nothing starts until it's confirmed."))
             return
-        await ctx.send(sender, CompletePayment(transaction_id=msg.transaction_id))
+        if not r["ok"]:
+            await ctx.send(sender, CancelPayment(transaction_id=tx, reason=r["note"]))
+            await ctx.send(sender, text_msg(f"That transfer doesn't match this invoice ({r['note']}). Nothing started."))
+            return
+        other = store.payment_consume("fetch-" + config.NETWORK, tx, r["index"], ref, job_id)
+        if other:
+            store.emit(job_id, "security", "PAYMENT_REUSE_BLOCKED", {"tx": tx[:24], "first_job": other})
+            await ctx.send(sender, CancelPayment(transaction_id=tx, reason="this transfer already paid for another job"))
+            return
+        store.invoice_set(ref, "paid", tx)
+        await ctx.send(sender, CompletePayment(transaction_id=tx))
         await self._start(ctx, sender, job_id)
+
+    async def _recheck_invoices(self, ctx: Context):
+        for r in store._q("SELECT * FROM invoices WHERE state='pending_readback'"):
+            inv = dict(r)
+            await self._settle_invoice(ctx, inv["user"], inv, inv["tx_hash"])
 
     # ------------------------------------------------------------------ chat entry
 
@@ -218,6 +259,8 @@ class EvorynCore(EvoAgent):
         low = text.lower()
         if not text:
             return
+        if sess.get("stage") == "consent" and re.fullmatch(r"(approve substitution|book (the )?demo( account)? instead|yes,? book (the )?demo instead)", low):
+            return await self._on_selection(ctx, sender, {"action": "approve_substitution", "job_id": sess.get("job_id")}, sess)
         if sess.get("stage") == "consent" and low in {"yes", "approve", "go", "do it", "hire", "ok", "confirm", "yes please"}:
             return await self._on_selection(ctx, sender, {"action": "approve", "job_id": sess.get("job_id")}, sess)
         if low in {"stop", "cancel", "abort", "halt"}:
@@ -342,7 +385,30 @@ class EvorynCore(EvoAgent):
                          "price_fet": float(a["manifest"].get("price_fet", 0)) if a else 1.5})
         return crew
 
+    @staticmethod
+    def _booking_drafts(contract: OutcomeContract, sess: dict) -> list[dict]:
+        out = []
+        for s in contract.plan:
+            if (s.skill or "") == "booker" or s.capability in {"booking", "scheduling"}:
+                d = intents.draft_booking(dict(s.inputs or {}), sess.get("details") or {})
+                if sess.get("substitution_ok") == d["requested_business"] and d["requested_business"]:
+                    d["substitution_approved"] = True
+                out.append(d)
+        return out[:1]
+
     async def _send_contract(self, ctx: Context, sender: str, contract: OutcomeContract):
+        sess = store.get_session(sender)
+        drafts = self._booking_drafts(contract, sess)
+        sess["intents"] = drafts  # exactly what the card shows is what gets frozen on approval
+        store.set_session(sender, sess)
+        booking_note = ""
+        for d in drafts:
+            booking_note += (f"\n\n**Booking terms you're approving:** {d['service'] or 'appointment'} at **{d['provider_name']}**, for "
+                             f"{d['attendee'] or '(email needed)'}, between {d['window_start']} and {d['window_end']}.")
+            if intents.needs_substitution(d):
+                booking_note += (f"\n⚠️ **{d['requested_business']}** isn't connected to any booking system I can use. Approving this contract does "
+                                 f"NOT book anywhere else. Reply **book demo instead** to separately approve booking with {d['provider_name']}; "
+                                 f"otherwise the booking step stops without booking.")
         crew = self._crew(contract)
         steps = "\n".join(f"{i}. **{c['name']}**: {s.goal}" + (f"  _(needs your OK: {s.external_action})_" if s.external_action else "")
                           + (f"  ✓ {len(s.criteria)} check(s)" if s.criteria else "")
@@ -355,7 +421,7 @@ class EvorynCore(EvoAgent):
             note += "\n\n**Guardian:** " + "; ".join(issues[:4])
         await ctx.send(sender, text_msg(
             f"**Outcome:** {contract.outcome}\n\n**Plan**\n{steps}\n\n**Budget cap:** {contract.budget_fet:g} FET. Agents get paid only when "
-            f"their outcome is verified.{note}", cards.contract_review(contract, crew)))
+            f"their outcome is verified.{note}{booking_note}", cards.contract_review(contract, crew)))
 
     async def _details_from_text(self, ctx: Context, sender: str, text: str, sess: dict):
         job = store.get_job(sess["job_id"])
@@ -416,14 +482,29 @@ class EvorynCore(EvoAgent):
                 return
             fee = float(config.USER_FEE_FET or 0)
             if fee > 0:  # payment request first, before any LLM call (ASI:One renders the payment card)
-                sess["stage"] = "payment"
+                from .. import money
+
+                ref = "inv_" + uuid4().hex[:20]  # unique per invoice; must appear in the transfer memo
+                store.invoice_open(ref, sender, job_id, money.to_atto(fee), str(self.wallet.address()), ttl=900)
+                sess["stage"], sess["invoice"] = "payment", ref
                 store.set_session(sender, sess)
                 await ctx.send(sender, RequestPayment(
                     accepted_funds=[Funds(amount=f"{fee:g}", currency="FET", payment_method="fet_direct")],
-                    recipient=str(self.wallet.address()), deadline_seconds=300, reference=job_id,
-                    description=f"EVORYN outcome contract {job_id}"))
+                    recipient=str(self.wallet.address()), deadline_seconds=900, reference=ref,
+                    description=f"EVORYN outcome contract {job_id}. Put {ref} in the transfer memo."))
                 return
             return await self._start(ctx, sender, job_id)
+        if action == "approve_substitution":
+            if sess.get("stage") != "consent" or job_id != sess.get("job_id"):
+                return
+            req = next((d["requested_business"] for d in sess.get("intents") or [] if d.get("requested_business")), "")
+            if not req:
+                return
+            sess["substitution_ok"] = req
+            store.set_session(sender, sess)
+            store.emit(job_id, "evoryn", "SUBSTITUTION_APPROVED", {"instead_of": req})
+            job = store.get_job(job_id)
+            return await self._send_contract(ctx, sender, OutcomeContract(**job["contract"]))
         if action == "reject":
             sess["stage"] = "idle"
             store.set_session(sender, sess)
@@ -456,6 +537,9 @@ class EvorynCore(EvoAgent):
         store.kv_set(f"budget:{job_id}", c.budget_fet)
         store.kv_set(f"approved:{job_id}", sorted(set(sess.get("targets", [])) | set(store.standing(sender))))
         store.kv_set(f"jobsess:{job_id}", {"user_text": sess.get("user_text", ""), "details": sess.get("details", {})})
+        frozen = intents.freeze(job_id, sess.get("intents") or [])  # the approved terms become immutable here
+        if frozen:
+            store.emit(job_id, "evoryn", "INTENTS_FROZEN", {"ids": frozen})
         grants.root(sender, job_id, self.address, store.kv_get(f"approved:{job_id}") or [], c.budget_fet)  # the user's yes, as a signed grant
         c.status = JobStatus.RUNNING
         store.save_job(job_id, sender, c.status.value, c.model_dump())
@@ -526,7 +610,7 @@ class EvorynCore(EvoAgent):
                     "failed": "⚠️", "cancelled": "⏹", "needs_reconciliation": "🔁"}.get(row["status"], "•")
             cl = row.get("claims") or {}
             pay = str(cl.get("payment", "none"))
-            tag = {"settled_onchain": f" · paid {row.get('amount', 0):g} FET on chain", "settled_test": f" · Stripe test charge {row.get('amount', 0):g}",
+            tag = {"settled_onchain": f" · {row.get('amount', 0):g} {'testnet ' if config.NETWORK == 'testnet' else ''}FET transferred on chain", "settled_test": f" · Stripe test charge {row.get('amount', 0):g}",
                    "settled_simulated": f" · simulated credit {row.get('amount', 0):g} (no money moved)"}.get(pay, f" · {pay.replace('_', ' ')}")
             if cl.get("outcome_verified") and not cl.get("target_outcome"):
                 tag += " · service done, your goal still waiting on others"
@@ -630,7 +714,9 @@ class EvorynCore(EvoAgent):
         mv = money_view
         claims_line = (f"Executed {claims_summary['executed']}/{len(rows)} · provider confirmed {claims_summary['provider_confirmed']} · "
                        f"service verified {claims_summary['outcome_verified']} · your goal reached {claims_summary['target_outcome']} · "
-                       f"real FET paid {mv['real_fet_paid']:g}" + (f" · Stripe test charges {mv['stripe_test_charges']:g}" if mv['stripe_test_charges'] else "")
+                       + (f"testnet FET transferred {mv['test_token_transferred']:g} (test tokens, not revenue)" if config.NETWORK == "testnet"
+                        else f"FET paid on chain {mv['real_fet_paid']:g}")
+                       + (f" · Stripe test charges {mv['stripe_test_charges']:g}" if mv['stripe_test_charges'] else "")
                        + (f" · simulated credits {mv['simulated_credits']:g} (no money moved)" if mv['simulated_credits'] else ""))
         await ctx.send(sender, text_msg(f"**{status.value.replace('_', ' ').title()}.** {wrap}\n\n_{claims_line}_",
                                         cards.outcome_receipt(job_id, c.outcome, verified, pending, blocked, spend, simulated)))
@@ -639,6 +725,10 @@ class EvorynCore(EvoAgent):
     # ------------------------------------------------------------------ commitments (event driven, consent first)
 
     async def _tick(self, ctx: Context):
+        try:
+            await self._recheck_invoices(ctx)
+        except Exception:
+            ctx.logger.error(traceback.format_exc())
         for c in store.commitments(due_before=time.time()):
             try:
                 if c["kind"] == "monitor" and c.get("monitor_skill"):

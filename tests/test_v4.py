@@ -140,8 +140,12 @@ async def t2c():
 
 
 async def t2d():
+    # v5 fixture: claims are structured statements (P0-E: a bare term list is co-occurrence, not support). Same property.
+    from evoryn.entail import make_claim
+
     PAGE["text"] = "In San Jose, front pads and rotors run $350 to $650, typically about $480."
-    st, note = await infra._check({"kind": "web_citation", "ref": "https://x.com/d", "detail": {"claims": [["350", "650", "480"]]}}, job_id="j2d")
+    claim = make_claim("Front pads and rotors run $350 to $650, typically $480.")
+    st, note = await infra._check({"kind": "web_citation", "ref": "https://x.com/d", "detail": {"claims": [claim]}}, job_id="j2d")
     return (st == "confirmed", f"{st}: {note}")
 
 
@@ -237,8 +241,18 @@ async def get_booking(uid):
 calcom.get_booking = get_booking
 
 
+def freeze_intent(job, **kw):
+    """v5 fixture: the Verifier compares against the user approved intent (P0-D), so each job gets one."""
+    from evoryn import intents
+
+    intents.freeze(job, [{"kind": "booking", "event_type": 4242, "provider_name": "EVORYN Demo Garage (team test account)",
+                          "requested_business": "", "substitution_approved": False, "service": "brakes", "attendee": "tirth@example.com",
+                          "attendee_name": "Tirth", "window_start": "2026-12-08T00:00:00Z", "window_end": "2026-12-08T23:59:00Z", **kw}])
+
+
 async def t5(uid, **kw):
     bk(uid, **kw)
+    freeze_intent("j5" + uid)
     st, note = await infra._check({"kind": "booking_confirmed", "ref": uid,
                                    "detail": {"event_type": 4242, "start": "2026-12-08T17:00:00.000Z", "attendee": "tirth@example.com"}}, job_id="j5" + uid)
     return st, note
@@ -272,7 +286,7 @@ async def book(event, start, name, email, tz, idem, notes=""):
     return {"uid": uid, "status": "accepted", "start": start}
 
 
-async def find_by_idem(idem, email=None):
+async def find_by_idem(idem, email=None, **kw):
     for b in SERVER.values():
         if b["metadata"].get("evoryn_idem") == idem[:40]:
             return {"uid": b["uid"], "status": b["status"], "start": b["start"]}
@@ -282,6 +296,7 @@ async def find_by_idem(idem, email=None):
 calcom.slots, calcom.book, calcom.find_by_idem = slots, book, find_by_idem
 store.save_job("j6", "agent1qowner", "running", {})
 store.kv_set("approved:j6", ["booking:4242"])
+freeze_intent("j6")
 
 
 def wc_for(inputs):
@@ -290,11 +305,17 @@ def wc_for(inputs):
 
 
 async def t5e():
+    # v5 fixture: without an explicitly approved substitution nothing is booked at all (P0-D, test_v5). Here the user
+    # DID approve the substitution, and the confirmed provider must still be the demo account, never Joe's Garage.
     SERVER.clear()
-    out = await specialists.booker_work(wc_for({"business": "Joe's Garage", "service": "brakes", "name": "Tirth", "email": "tirth@example.com",
-                                                 "_idem": "idem-5e"}))
+    store.save_job("j5e", "agent1qowner", "running", {})
+    store.kv_set("approved:j5e", ["booking:4242"])
+    freeze_intent("j5e", requested_business="Joe's Garage", substitution_approved=True)
+    req = TaskRequest(task_id="t5e", job_id="j5e", skill="booker", goal="book brakes", inputs_json="{}")
+    out = await specialists.booker_work(WorkContext(agent=probe, ctx=Ctx(), task=req, inputs={"business": "Joe's Garage", "_idem": "idem-5e"}))
     s = out.summary
-    return ("EVORYN Demo Garage" in s and "booked at Joe's Garage" not in s.lower() and "Joe's Garage" not in s.split("not ")[0], s[:160])
+    return (s.startswith("Booked brakes at EVORYN Demo Garage") and out.data.get("provider", "").startswith("EVORYN Demo Garage")
+            and "booked at joe's garage" not in s.lower(), s[:160])
 
 
 async def t6():

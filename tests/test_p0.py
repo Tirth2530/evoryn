@@ -221,7 +221,11 @@ async def p03():
     infra._fetch_page = page
     st, note = await infra._check({"kind": "web_citation", "ref": "https://ex.com/a", "detail": {"claim_terms": ["480", "650"]}}, job_id="jx")
     ok("live page that doesn't support the claim -> unconfirmed", st == "unconfirmed", note)
-    st, _ = await infra._check({"kind": "web_citation", "ref": "https://ex.com/b", "detail": {"claim_terms": ["300"]}}, job_id="jx")
+    # v5 fixture: claims are structured statements (P0-E); a bare term list no longer counts. Same property as before.
+    from evoryn.entail import make_claim
+
+    st, _ = await infra._check({"kind": "web_citation", "ref": "https://ex.com/b",
+                                "detail": {"claims": [make_claim("Brake jobs usually cost up to 300 dollars.")]}}, job_id="jx")
     ok("page containing the claimed figure -> confirmed", st == "confirmed")
     st, _ = await infra._check({"kind": "computation", "ref": "sum=10"}, job_id="j_first")
     # fixture: email_found now needs the owner's mailbox to read the message back (v4 #3); v3's version of this
