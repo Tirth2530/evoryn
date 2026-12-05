@@ -1,27 +1,27 @@
-# EVORYN agents
+# EVORYN agents (public deployment)
 
-Regenerate after setting your own `EVORYN_SEED_PREFIX`: `python agents_table.py` (addresses below are for the default dev seed).
+All registered on Agentverse as mailbox agents with the Chat Protocol and Payment Protocol. Addresses derive from the deployment's secret seed; run `python agents_table.py` to list the addresses for your own deployment.
 
-| Agent | Skill | Address | Job |
-|---|---|---|---|
-| EVORYN | `evoryn` | `agent1qdhwc292rpd0axqnqt7sd80qw6pgwmng9wnp4t7t59vfg9e79dlkqv6m8y7` | Front door in ASI:One |
-| EVORYN Treasurer | `treasurer` | `agent1qdr4yg4wghhl3eemhlu9mqhappx8yftxtqvc9m2sql0x3eavl4jgwatp69y` | Holds the job budget and pays agents only for verified outcomes. |
-| EVORYN Verifier | `verifier` | `agent1q0euskktl7rlh0gylhv8rawh9lxvugnrlnzw55qw5t045d90cv85ygjmdj5` | Independent proof checker. Fails closed. Prose is never proof. |
-| EVORYN Watchdog | `watchdog` | `agent1qv0m98640tznudwzt6f6jfhku2pwjax803v4huklxakrkyk0rwkzu9pekky` | Keeps the crew alive: health checks, retries, failover. |
-| EVORYN Guardian | `guardian` | `agent1qgkejql2ph7av389jnjtw7vycxlfk730kmzjsn52d8ejgtrhww6rss7snvv` | Policy gate: every outside action needs your yes. |
-| EVORYN Genesis | `genesis` | `agent1qdhjsxvmvls9dd3r37pfgtu2fcyh2x0mmfnu8h3tgyw9yqttl08h5nlwmhy` | Builds, tests and launches a new specialist agent when none exists. |
-| EVORYN Sentinel | `sentinel` | `agent1q0paaz7kktcvex4frju2p73a5g2uhzl6gwgufs58wrgs79dvuvlzz8e3tfk` | Locks down your accounts when a device is lost or hacked. |
-| EVORYN Breachwatch | `breachwatch` | `agent1q0z77srgdndpy7flq9ng4f86lq3ly4v23y7vfq7tu4gky3vql3a6quvfa0d` | Tells you which of your accounts leaked, live. |
-| EVORYN Voyager | `voyager` | `agent1q0n4y04w2gq5p8zzqunyww8rud67504n4mqkjasxy8548tcavnju76x2mns` | Keeps your trip alive when things go wrong. |
-| EVORYN Chronos | `chronos` | `agent1qfdwgjrdfyha5mn9c4ueuqkf6eyjzejgtljfhpxpv83nuspx2y6hwzphggu` | Puts deadlines and plans on your calendar so nothing slips. |
-| EVORYN Courier | `courier` | `agent1qdnfh3enwzwne70jl34yxh5jn96qqfmrfdhnlvuejfh63wq7jd50kvunuea` | Sends the emails and texts you approved, with proof they left. |
-| EVORYN Caller | `caller` | `agent1qwhr50zjfzplqk89g5v2j9vd6lr0ehrprz5shfvx8zgcgtm23ha0w6engl7` | Makes the phone calls you hate making, and tells you what they said. |
-| EVORYN Lexicon | `lexicon` | `agent1qvu7lp55ejcq3sgwv687aawjldmekff3tlzd4echpqu6v7d63g8lxmekejw` | Reads policies, bills and contracts, and proves every fact with a quote. |
-| EVORYN Scholar | `scholar` | `agent1qfg5dee58j303adr20ztq4myydy4870vlrds7dnhz08k2pjfw595ze9vgr8` | Live research with sources, never from memory. |
-| EVORYN Shield | `shield` | `agent1q0nu7nkuh6ffgkkl6xgsqpys0hk94fpupxtgljjc037q55xlkr2fx0umqmz` | Your insurance advocate: what's covered, what to file, and filing it. |
-| EVORYN Market | `market` | `agent1qwqp66cks7dhv7np9k5qa9mr0xq0cwqf833un0ttaew54gq8y2cfs29kxyh` | Finds the best replacement you can actually get today. |
-| EVORYN Price Scout | `pricescout` | `agent1q0hq9ynsemw8d836us698sg0xuvka9mukr2j6z69du3s00sgjczsk9k6sc8` | Tells you if a quote is fair, with sources. |
-| EVORYN Locus | `locus` | `agent1qtswxr46pxmlja029e4ufjr8wlhf7l5ux8tlw3manfsnvrcqsh5txq002h2` | Finds real local businesses with phone numbers. |
-| EVORYN Broker | `broker` | `agent1qwplxxe9wnhhakvku5qjegknvvh5a5s8m2qnl6wh8x3aecf5ak4ugpw2ut4` | Negotiates prices and bills down for you. |
-| EVORYN Advocate | `advocate` | `agent1qfzzp4tsa4zhc8g7gd5pk6d7n6xs8aftmmw7tm9239dt5styaac0vpjq580` | Turns 'that's not fair' into a cited demand letter, and sends it. |
-| EVORYN Ledgerly | `ledgerly` | `agent1qvzul40pegcf4geujnltu8g6lakawftgskvhfwtss0w2vkw3c4jlgl8xjwx` | Finds the overcharges hiding in your bills. |
+| Agent | Address | What it does |
+|---|---|---|
+| [EVORYN](https://agentverse.ai/agents/details/agent1qgwr2zz7n2v70qsjmu7pptqdkmqmn3udtnachx8g4s2kea0w80wfxkqxxjw/profile) | `agent1qgwr2zz7n2v70qsjmu7pptqdkmqmn3udtnachx8g4s2kea0w80wfxkqxxjw` | Front door in ASI:One. Writes the outcome contract, hires the crew, reports what was proven. |
+| [EVORYN Treasurer](https://agentverse.ai/agents/details/agent1qfp6nhdtr9ca6wq6neeupetjzv3lpxsp720s6tgrx7nsrumza34jclhv893/profile) | `agent1qfp6nhdtr9ca6wq6neeupetjzv3lpxsp720s6tgrx7nsrumza34jclhv893` | Holds the job budget and pays agents only for verified outcomes. |
+| [EVORYN Verifier](https://agentverse.ai/agents/details/agent1qdk8p0es2f4d24vgr0vp27a2zpnpvjkamrhs2a9l5zzkjxmyty7ckvjes0v/profile) | `agent1qdk8p0es2f4d24vgr0vp27a2zpnpvjkamrhs2a9l5zzkjxmyty7ckvjes0v` | Independent proof checker. Fails closed. Prose is never proof. |
+| [EVORYN Watchdog](https://agentverse.ai/agents/details/agent1q22wskj9z6k0kza30hr52y73tt936antu8qst2vn6pp75aymnvxjzq2p3j2/profile) | `agent1q22wskj9z6k0kza30hr52y73tt936antu8qst2vn6pp75aymnvxjzq2p3j2` | Health checks, retries, failover. |
+| [EVORYN Guardian](https://agentverse.ai/agents/details/agent1qde2phzr3dkunyw2flfkkgrgzuec50zm2qfhz3pqj2s00jd9l8zu7er3dw5/profile) | `agent1qde2phzr3dkunyw2flfkkgrgzuec50zm2qfhz3pqj2s00jd9l8zu7er3dw5` | Policy gate: every outside action needs your yes. |
+| [EVORYN Genesis](https://agentverse.ai/agents/details/agent1qwv5yntmgtea22hrewgjln3lhn8app7678q0wl8llyxhphu3x0wpq3dgqej/profile) | `agent1qwv5yntmgtea22hrewgjln3lhn8app7678q0wl8llyxhphu3x0wpq3dgqej` | Builds, tests and launches a new specialist when none exists. |
+| [EVORYN Sentinel](https://agentverse.ai/agents/details/agent1qf4jtdzt5jjqtu6dwc4yej3d797c5f74vg5jmfmhxnepdr4892wxc2vzy3l/profile) | `agent1qf4jtdzt5jjqtu6dwc4yej3d797c5f74vg5jmfmhxnepdr4892wxc2vzy3l` | Locks down your accounts when a device is lost or hacked. |
+| [EVORYN Breachwatch](https://agentverse.ai/agents/details/agent1qfh9hjkrztq3yd9zerv6avekyyw59enc7uhvanrnal7a7dksszy2xu2rqdg/profile) | `agent1qfh9hjkrztq3yd9zerv6avekyyw59enc7uhvanrnal7a7dksszy2xu2rqdg` | Tells you which of your accounts leaked, live. |
+| [EVORYN Chronos](https://agentverse.ai/agents/details/agent1qf2zpgxu9tkdrgqg0uchnarvz5qzdjj5p45p868f7fzpceem6pp5c7t59wn/profile) | `agent1qf2zpgxu9tkdrgqg0uchnarvz5qzdjj5p45p868f7fzpceem6pp5c7t59wn` | Puts deadlines and plans on your calendar. |
+| [EVORYN Lexicon](https://agentverse.ai/agents/details/agent1qwhvnju47ap65fzxsntxg2xkvxjvy5c4qlc9sn0xncqaxq5k6gpcz4uskx3/profile) | `agent1qwhvnju47ap65fzxsntxg2xkvxjvy5c4qlc9sn0xncqaxq5k6gpcz4uskx3` | Reads policies, bills and contracts, and proves every fact with a quote. |
+| [EVORYN Scholar](https://agentverse.ai/agents/details/agent1q0lrt052yuf4kr7ys47fp67zduxphtcs0mek4yn9mtp5hg5z7j705t95std/profile) | `agent1q0lrt052yuf4kr7ys47fp67zduxphtcs0mek4yn9mtp5hg5z7j705t95std` | Live research with sources, never from memory. |
+| [EVORYN Shield](https://agentverse.ai/agents/details/agent1qfju7wn2rt3jrq53e83fz4kak6gnglnjqczfhapsqcxd987zyu7g6d6u7v2/profile) | `agent1qfju7wn2rt3jrq53e83fz4kak6gnglnjqczfhapsqcxd987zyu7g6d6u7v2` | Insurance advocate: what's covered and what to file. |
+| [EVORYN Market](https://agentverse.ai/agents/details/agent1qdze2x4ch9fjw7rcafmkkr8xnxajvfxjenh5q9cuz53faqcs0r8z74y7tsv/profile) | `agent1qdze2x4ch9fjw7rcafmkkr8xnxajvfxjenh5q9cuz53faqcs0r8z74y7tsv` | Finds the best replacement you can actually get today. |
+| [EVORYN Price Scout](https://agentverse.ai/agents/details/agent1qf9vwjqjkhd6mhhgrjfc47lv8cm8d4tqeev3n2z2q77kdderthr7glzacrf/profile) | `agent1qf9vwjqjkhd6mhhgrjfc47lv8cm8d4tqeev3n2z2q77kdderthr7glzacrf` | Tells you if a quote is fair, with sources. |
+| [EVORYN Locus](https://agentverse.ai/agents/details/agent1qt2vjg09uddgtnr2tesenq4u8xcmu0j2qzyjpu0gqgk8m42hndvsza9ag78/profile) | `agent1qt2vjg09uddgtnr2tesenq4u8xcmu0j2qzyjpu0gqgk8m42hndvsza9ag78` | Finds real local businesses with phone numbers (OpenStreetMap). |
+| [EVORYN Broker](https://agentverse.ai/agents/details/agent1qtxgdw3qqjjcmmg07fsndftlqwtjpdmvfhd0vsu2k0d6anmcm4gtg0xplel/profile) | `agent1qtxgdw3qqjjcmmg07fsndftlqwtjpdmvfhd0vsu2k0d6anmcm4gtg0xplel` | Negotiates prices and bills down for you. |
+| [EVORYN Advocate](https://agentverse.ai/agents/details/agent1qgw3mnrr8uyjqdx8zhwerxxgtn7ehlvqnuqgsxuua7jc6qtd8pjfkzr0gdq/profile) | `agent1qgw3mnrr8uyjqdx8zhwerxxgtn7ehlvqnuqgsxuua7jc6qtd8pjfkzr0gdq` | Turns 'that's not fair' into a cited demand letter. |
+| [EVORYN Ledgerly](https://agentverse.ai/agents/details/agent1qfzsgqqw2258nkxf0xg5gv06dzjsjx5ufpcce3d0mnm3ukq3pjkm5l9t8jz/profile) | `agent1qfzsgqqw2258nkxf0xg5gv06dzjsjx5ufpcce3d0mnm3ukq3pjkm5l9t8jz` | Finds the overcharges hiding in your bills. |
+| [EVORYN Booker](https://agentverse.ai/agents/details/agent1qfajm4s6mf2pmul3gmsxgpltf9znznqhz3esp7pzwlxwknvl806dg2kya66/profile) | `agent1qfajm4s6mf2pmul3gmsxgpltf9znznqhz3esp7pzwlxwknvl806dg2kya66` | Turns 'find me a time' into a confirmed Cal.com booking. |
+
+Three more specialists ship in the code and start automatically when their integration is configured: **Courier** (email and SMS, needs Gmail app password or Twilio), **Caller** (phone calls, needs Twilio), **Voyager** (inbox and travel, needs Gmail IMAP). The public deployment doesn't run them, so nothing unusable is listed.
