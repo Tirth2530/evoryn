@@ -13,7 +13,7 @@ import uuid
 from enum import Enum
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from uagents import Model
 
 
@@ -117,7 +117,27 @@ class Claims(BaseModel):
     notes: list[str] = Field(default_factory=list)
 
 
-class Criterion(BaseModel):
+class Lenient(BaseModel):
+    """Model output is not a schema guarantee: a null where we expect a value means "use the default" (or "" for a
+    required string), never a crash in front of the user."""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _nulls_to_defaults(cls, data):
+        if not isinstance(data, dict):
+            return data
+        out = {}
+        for k, v in data.items():
+            f = cls.model_fields.get(k)
+            if v is None and f is not None:
+                if f.is_required():
+                    out[k] = ""
+                continue  # optional field: fall back to its default
+            out[k] = v
+        return out
+
+
+class Criterion(Lenient):
     """Machine checkable acceptance criterion, evaluated deterministically by the Outcome Judge.
 
     type=evidence: count evidence of `kind` whose check is in `states` (default confirmed) >= `min`
@@ -138,7 +158,7 @@ class Criterion(BaseModel):
     value: Any = None
 
 
-class PlanStep(BaseModel):
+class PlanStep(Lenient):
     step_id: str
     skill: str = ""  # specialist skill id (or "genesis:<capability>"); empty when capability is set
     capability: str | None = None  # let the market pick: agents bid for this capability tag
@@ -149,8 +169,22 @@ class PlanStep(BaseModel):
     max_price_fet: float = 0.0
     criteria: list[Criterion] = Field(default_factory=list)
 
+    @model_validator(mode="before")
+    @classmethod
+    def _clean(cls, data):
+        if isinstance(data, dict):
+            data = dict(data)
+            ok = {"evidence", "field", "number", "count", "text", "status", "receipt"}
+            data["criteria"] = [c for c in (data.get("criteria") or []) if isinstance(c, dict) and c.get("type") in ok]
+            for k in ("inputs",):
+                if not isinstance(data.get(k), dict):
+                    data.pop(k, None)
+            if not isinstance(data.get("depends_on"), list):
+                data.pop("depends_on", None)
+        return data
 
-class SuccessCriterion(BaseModel):
+
+class SuccessCriterion(Lenient):
     criterion_id: str
     description: str
     evidence_kinds: list[str] = Field(default_factory=list)

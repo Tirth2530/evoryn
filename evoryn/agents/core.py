@@ -351,7 +351,10 @@ class EvorynCore(EvoAgent):
             return
         review = await self.call(ctx, "guardian", "review contract", {"contract": raw, "user_text": text, "standing": store.standing(sender)}, job_id)
         rd = loads(review.data_json, {}) or {}
-        raw["plan"] = rd.get("plan", raw.get("plan") or [])
+        raw["plan"] = [s for s in (rd.get("plan", raw.get("plan")) or []) if isinstance(s, dict)]
+        for i, s in enumerate(raw["plan"]):  # model output may omit ids or send nulls
+            s["step_id"] = str(s.get("step_id") or f"s{i + 1}")
+            s["goal"] = str(s.get("goal") or s.get("capability") or s.get("skill") or "step")
         est = float(rd.get("estimated_cost") or 0)
         budget = max(float(raw.get("budget_fet") or 3), round(est * 1.5 + 0.49), 3)
         contract = OutcomeContract(

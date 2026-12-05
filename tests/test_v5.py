@@ -629,6 +629,21 @@ async def p1_two():
 check("P1 our booking on page 3 of 250 is found", p1_page)
 check("P1 two bookings with our key: reconciliation refuses to guess", p1_two)
 
+# ============================================================================ live run regressions
+print("LIVE. model output with nulls (seen with gpt-6.2-sol on the first live run) doesn't crash planning")
+from evoryn.contracts import OutcomeContract  # noqa: E402
+
+
+def live_nulls():
+    c = OutcomeContract(job_id="jL", user_goal="x", outcome="x", success_criteria=[{"criterion_id": "c1", "description": None}],
+                        budget_fet=3, plan=[{"step_id": "s1", "skill": None, "capability": "pricing", "goal": "fair price",
+                                             "inputs": None, "criteria": [{"type": "nonsense"}, {"type": "evidence", "kind": "web_citation"}]}])
+    st = c.plan[0]
+    return (st.skill == "" and st.inputs == {} and len(st.criteria) == 1, f"skill={st.skill!r} criteria={len(st.criteria)}")
+
+
+check("LIVE null skill / inputs and an unknown criterion type are normalized, not fatal", live_nulls)
+
 failed = [r for r in RESULTS if not r[1]]
 print(f"\n{len(RESULTS) - len(failed)}/{len(RESULTS)} v5 checks passed")
 sys.exit(1 if failed else 0)

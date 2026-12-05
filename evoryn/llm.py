@@ -55,20 +55,32 @@ async def _create(client, kwargs: dict) -> Any:
     """Newer reasoning models reject `temperature` and want `max_completion_tokens` instead of `max_tokens`.
     Try the request as written, then drop/rename whatever the API says it doesn't support."""
     kw = dict(kwargs)
+    learned = _ADJUST.setdefault(kw.get("model", ""), set())
+    for fix in learned:  # apply what this model already told us, so we don't pay for the same 400 every call
+        _apply(kw, fix)
     for _ in range(3):
         try:
             return await client.chat.completions.create(**kw)
         except Exception as e:
             msg = str(e).lower()
-            if "max_tokens" in msg and "max_tokens" in kw:
-                kw["max_completion_tokens"] = kw.pop("max_tokens")
-            elif "temperature" in msg and "temperature" in kw:
-                kw.pop("temperature")
-            elif "response_format" in msg and "response_format" in kw:
-                kw.pop("response_format")
-            else:
+            fix = ("max_tokens" if "max_tokens" in msg and "max_tokens" in kw else
+                   "temperature" if "temperature" in msg and "temperature" in kw else
+                   "response_format" if "response_format" in msg and "response_format" in kw else None)
+            if not fix:
                 raise
+            learned.add(fix)
+            _apply(kw, fix)
     return await client.chat.completions.create(**kw)
+
+
+_ADJUST: dict[str, set] = {}
+
+
+def _apply(kw: dict, fix: str) -> None:
+    if fix == "max_tokens" and "max_tokens" in kw:
+        kw["max_completion_tokens"] = kw.pop("max_tokens")
+    elif fix in kw:
+        kw.pop(fix)
 
 
 async def json_call(system: str, user: str, temperature: float = 0.2, max_tokens: int = 2500) -> Any:
