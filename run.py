@@ -136,11 +136,17 @@ async def _agentverse_refresh(agents):
 
     await asyncio.sleep(75)
     rounds = 0
+    published_once = False
     while True:
         status = await _listing_status([a.address for a in ordered])
-        if status is None:  # couldn't read the listing: fall back to re-publishing everyone
-            await push(ordered)
-            log.info(f"Agentverse status refreshed for {total} agents (listing not readable)")
+        if status is None:
+            # Can't read the listing (Agentverse puts a bot check in front of it). Re-publish once after startup, which
+            # is what turns the dashboard Active, and then leave it alone: blind repeats flip the dashboard back to
+            # Inactive even though the Almanac keeps every agent live.
+            if not published_once:
+                await push(ordered)
+                published_once = True
+                log.info(f"Agentverse status refreshed for {total} agents")
             await asyncio.sleep(900)
             continue
         stale = [a for a in ordered if status.get(a.address) != "active"]
