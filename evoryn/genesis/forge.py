@@ -347,7 +347,9 @@ async def forge_agent(wc: WorkContext) -> WorkOutput:
     fields = list(spec.get("output_fields") or fields)
     wc.emit("ARCHETYPE_SELECTED", {"archetype": arch, "rationale": spec.get("rationale", "")[:300]})
     skill = f"gen{slug(spec.get('name', 'agent'))}{hashlib.sha1(capability.encode()).hexdigest()[:4]}"
-    base = {"skill": skill, "name": ("EVORYN " + spec.get("name", "Specialist"))[:32], "tagline": spec.get("tagline", capability)[:200],
+    nm = "EVORYN " + spec.get("name", "Specialist")
+    nm = nm if len(nm) <= 32 else nm[:32].rsplit(" ", 1)[0]  # never cut a word in half
+    base = {"skill": skill, "name": nm, "tagline": spec.get("tagline", capability)[:200],
             "capability": capability, "archetype": arch, "fields": fields, "method": spec.get("method", ""),
             "rationale": spec.get("rationale", ""), "created": datetime.utcnow().isoformat() + "Z", "parent_job": wc.job_id,
             "price_fet": 0.5, "version": 1}

@@ -163,14 +163,14 @@ async def _listing_status(addresses: list[str]) -> dict[str, str] | None:
 
     want = set(addresses)
     try:
-        async with httpx.AsyncClient(timeout=20) as c:
+        async with httpx.AsyncClient(timeout=20, headers={"User-Agent": "Mozilla/5.0 (EVORYN status check)", "Accept": "application/json"}) as c:
             r = await c.post("https://agentverse.ai/v1/search/agents", json={"search_text": "EVORYN", "limit": 100})
         if r.status_code != 200:
-            logging.getLogger("evoryn").debug(f"listing read failed: HTTP {r.status_code}")
+            logging.getLogger("evoryn").info(f"Agentverse listing not readable (HTTP {r.status_code}); re-publishing everyone instead")
             return None
         return {x["address"]: x.get("status", "") for x in r.json().get("agents", []) if x.get("address") in want}
     except Exception as e:
-        logging.getLogger("evoryn").debug(f"listing read failed: {e}")
+        logging.getLogger("evoryn").info(f"Agentverse listing not readable ({type(e).__name__}: {str(e)[:120]}); re-publishing everyone instead")
         return None
 
 

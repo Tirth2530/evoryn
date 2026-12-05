@@ -27,10 +27,21 @@ INTENTS = [
 ]
 
 
+_QUESTION = re.compile(r"^\s*when\s+(does|do|did|is|are|was|were|will|would|should|can|could|must|has|have|had)\b", re.I)
+
+
+def is_question(text: str) -> bool:
+    """'When does my landlord have to…?' asks something now; 'when the price drops, tell me' sets up a commitment."""
+    t = text.strip()
+    return bool(_QUESTION.search(t)) or (t.endswith("?") and not re.match(r"^\s*(remind me|watch|monitor|keep an eye)\b", t, re.I))
+
+
 def detect(text: str) -> tuple[str, str] | None:
     for name, rx in INTENTS:
         m = rx.search(text)
         if m:
+            if name == "commit" and is_question(text):
+                continue
             return name, (m.groupdict().get("x") or text).strip()
     return None
 
