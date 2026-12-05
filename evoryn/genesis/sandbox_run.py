@@ -87,16 +87,28 @@ def _private_dirs() -> list[str]:
     return [d for d in dict.fromkeys(dirs) if d and os.path.isdir(d)]
 
 
+def _base_python() -> str:
+    """The real interpreter behind a venv. Generated code uses only the standard library, so it never needs the venv,
+    and the venv usually sits inside the home folder that the sandbox hides."""
+    return os.path.realpath(getattr(sys, "_base_executable", "") or sys.executable)
+
+
 def _mac_profile() -> str:
     from .. import config
 
     denies = "".join(f'(deny file-read* (subpath "{d}"))' for d in {os.path.expanduser("~"), _ROOT, str(config.DATA_DIR)})
-    return f'(version 1)(allow default)(deny network*)(deny file-write*)(allow file-write* (literal "/dev/null")){denies}'
+    # SBPL: the last matching rule wins. Re-allow only the Python installation itself (e.g. ~/.pyenv or a framework
+    # build), never the home folder, the project or EVORYN's data.
+    py = _base_python()
+    roots = {os.path.realpath(sys.base_prefix), os.path.dirname(os.path.dirname(py))}
+    allows = "".join(f'(allow file-read* (subpath "{r}"))' for r in sorted(roots)
+                     if r and r not in ("/", os.path.expanduser("~")) and not _ROOT.startswith(r) and not str(config.DATA_DIR).startswith(r))
+    return f'(version 1)(allow default)(deny network*)(deny file-write*)(allow file-write* (literal "/dev/null")){denies}{allows}'
 
 
 def _works(cmd: list[str]) -> bool:
     try:
-        return subprocess.run(cmd, capture_output=True, timeout=60).returncode == 0
+        return subprocess.run(cmd, capture_output=True, timeout=60, cwd="/").returncode == 0
     except Exception:
         return False
 
@@ -116,7 +128,7 @@ def backend() -> str:
         _BACKEND = "docker"
     elif shutil.which("unshare") and _works(_unshare_prefix() + [sys.executable, "-c", "pass"]):
         _BACKEND = "unshare"
-    elif shutil.which("sandbox-exec") and _works(["sandbox-exec", "-p", _mac_profile(), sys.executable, "-c", "pass"]):
+    elif shutil.which("sandbox-exec") and _works(["sandbox-exec", "-p", _mac_profile(), _base_python(), "-I", "-S", "-c", "pass"]):
         _BACKEND = "sandbox-exec"
     else:
         _BACKEND = "weak"
@@ -137,13 +149,13 @@ def _command(script_args: list[str]) -> list[str]:
     b = backend()
     if b == "docker":
         image = os.getenv("EVORYN_SANDBOX_IMAGE", "python:3.12-slim")
-        return ["docker", "run", "--rm", "-i", "--network", "none", "--read-only", "--tmpfs", "/tmp:rw,size=64m", "--memory", "256m",
+        return [shutil.which("docker") or "docker", "run", "--rm", "-i", "--network", "none", "--read-only", "--tmpfs", "/tmp:rw,size=64m", "--memory", "256m",
                 "--cpus", "1", "--pids-limit", "64", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--user", "65534:65534",
                 image, "python", "-I", "-S", *script_args]
     if b == "unshare":
         return _unshare_prefix() + [sys.executable, "-I", "-S", *script_args]
     if b == "sandbox-exec":
-        return ["sandbox-exec", "-p", _mac_profile(), sys.executable, "-I", "-S", *script_args]
+        return ["sandbox-exec", "-p", _mac_profile(), _base_python(), "-I", "-S", *script_args]
     return [sys.executable, "-I", "-S", *script_args]
 
 
