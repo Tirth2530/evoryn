@@ -124,7 +124,7 @@ async def main():
         print("Needs OPENAI_API_KEY: this evaluation makes real model calls.")
         return
     calls = {"n": 0}
-    real_json, real_text = llm.json_call, llm.text_call
+    real_json, real_text = llm._json_call_raw, llm._text_call_raw
 
     async def cj(*a, **k):
         calls["n"] += 1
@@ -134,7 +134,7 @@ async def main():
         calls["n"] += 1
         return await real_text(*a, **k)
 
-    llm.json_call, llm.text_call = cj, ct
+    llm._json_call_raw, llm._text_call_raw = cj, ct
     rows = []
     for i, (desc, fields, gen) in enumerate(SPECS):
         visible, hidden = cases(gen, 2, 7000 + i), cases(gen, 12, 8000 + i)

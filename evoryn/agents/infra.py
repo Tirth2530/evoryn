@@ -272,7 +272,11 @@ async def _fetch_page(url: str) -> tuple[str, str, str]:
         async with httpx.AsyncClient(timeout=8, follow_redirects=True, headers={"User-Agent": "Mozilla/5.0 EVORYN-verifier"}) as c:
             r = await c.get(url)
         if r.status_code < 400:
-            text = re.sub(r"<[^>]+>", " ", r.text[:400_000])
+            import html as _html
+
+            raw = re.sub(r"(?is)<(script|style|noscript|svg|head)[^>]*>.*?</\1>", " ", r.text[:600_000])
+            raw = re.sub(r"(?i)<br\s*/?>|</(p|div|li|h[1-6]|tr|section|article)>", ". ", raw)  # keep sentence boundaries
+            text = _html.unescape(re.sub(r"<[^>]+>", " ", raw)).replace("\xa0", " ")
             return C.CONFIRMED.value, f"fetched (HTTP {r.status_code})", re.sub(r"\s+", " ", text)
         if r.status_code in {401, 403, 429}:
             return C.UNCONFIRMED.value, f"exists but blocked automated fetch (HTTP {r.status_code})", ""
@@ -495,13 +499,13 @@ async def _check_one(e: dict, job_id: str = "") -> tuple[str, str]:
 
             raw = d.get("claims") or ([d["claim_terms"]] if d.get("claim_terms") else [])
             claims = [c for c in raw if isinstance(c, dict) and c.get("text")]
+            state, note, text = await _fetch_page(ref)  # a source that doesn't exist is a failure whatever is claimed
+            if state != C.CONFIRMED.value:
+                return state, note
             if not raw:
                 return C.UNCONFIRMED.value, "no claim attached: a page that loads is not support for anything"
             if not claims:
                 return C.UNCONFIRMED.value, "claim is a bare list of terms with no statement or subject: co-occurrence is not support"
-            state, note, text = await _fetch_page(ref)
-            if state != C.CONFIRMED.value:
-                return state, note
             last = ""
             for c in claims:
                 st, why, passage = await entail.supported(text, c)
@@ -654,11 +658,17 @@ WATCHDOG = AgentSpec(
 # =========================================================================== Guardian
 
 
+def num_(v) -> float:
+    from ..sanitize import num
+
+    return num(v, 0.0)
+
+
 async def guardian_work(wc: WorkContext) -> WorkOutput:
     c = wc.inputs.get("contract", {}) or {}
     known = {a["skill"] for a in store.agents()}
     issues, targets, total = [], set(), 0.0
-    for st in c.get("plan", []):
+    for st in [s for s in (c.get("plan") or []) if isinstance(s, dict)]:
         sk = st.get("skill") or ""
         cap = st.get("capability")
         if cap and not sk:
@@ -668,21 +678,22 @@ async def guardian_work(wc: WorkContext) -> WorkOutput:
                 st["skill"], st["capability"] = f"genesis:{st.get('goal', cap)}", None
                 total += 1.5
             else:
-                total += max(float(a["manifest"].get("price_fet", 0)) for a in bidders)
+                total += max(num_(a["manifest"].get("price_fet")) for a in bidders)
         else:
             if sk not in known and not sk.startswith("genesis:"):
                 issues.append(f"step {st.get('step_id')}: unknown skill '{sk}', routed to Genesis")
                 st["skill"] = f"genesis:{st.get('goal', sk)}"
             a = store.agent(sk)
-            total += float((a or {}).get("manifest", {}).get("price_fet", 0) if a else 1.5)
-        blob = " ".join(str(v) for v in (st.get("inputs") or {}).values())
+            total += num_((a or {}).get("manifest", {}).get("price_fet")) if a else 1.5
+        inp = st.get("inputs") if isinstance(st.get("inputs"), dict) else {}
+        blob = " ".join(str(v) for v in inp.values())
         for m in EMAIL_RE.findall(blob):
             targets.add(m.lower())
         for m in PHONE_RE.findall(blob):
             targets.add(re.sub(r"[^\d+]", "", m))
     for doc_key in ("document", "text"):
         for st in c.get("plan", []):
-            t = str((st.get("inputs") or {}).get(doc_key, ""))
+            t = str((st.get("inputs") if isinstance(st.get("inputs"), dict) else {}).get(doc_key, ""))
             if t and doc_tools.screen_injection(t):
                 issues.append(f"step {st.get('step_id')}: document contains instructions aimed at agents; treated as data only")
     # a destination is approvable only if the USER supplied it (message or form), and not only inside text
@@ -706,7 +717,9 @@ async def guardian_work(wc: WorkContext) -> WorkOutput:
         ev = config.env("CALCOM_EVENT_TYPE_ID")
         if ev:
             targets.add(f"booking:{ev}")
-    budget = float(c.get("budget_fet", 0))
+    from ..sanitize import num
+
+    budget = num(c.get("budget_fet"), 3.0)
     if total > budget:
         issues.append(f"estimated crew cost {total:.2f} FET is above budget {budget:g} FET; raising budget suggestion")
     wc.emit("CONTRACT_REVIEWED", {"issues": issues, "targets": sorted(targets), "estimated_cost": round(total, 2)})

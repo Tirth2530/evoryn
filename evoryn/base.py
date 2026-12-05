@@ -87,6 +87,10 @@ def payment_decision(executed: bool, outcome_ok: bool, provider_confirmed: bool,
     return "pay"
 
 
+EXPECTED_ERRORS = {"LLMUnavailable", "APIConnectionError", "APITimeoutError", "RateLimitError", "ConnectError", "ReadTimeout",
+                   "ConnectTimeout", "TimeoutError", "ClientConnectorError", "HTTPStatusError", "ConnectionError", "NotConfigured"}
+
+
 def economic_work_id(user: str, job_id: str, step: str, provider: str, price: float, version: str) -> str:
     """Stable identity of one paid award: (user, job, step, provider, approved quote, provider version). Persisted before
     dispatch; every retry of the same award maps to the same hold and at most one settlement."""
@@ -378,8 +382,10 @@ class EvoAgent:
             try:
                 await self.on_chat(ctx, sender, msg)
             except Exception as e:
+                from .sanitize import friendly_error
+
                 ctx.logger.error(traceback.format_exc())
-                await ctx.send(sender, text_msg(f"Something broke on my side: {e}. Nothing was charged."))
+                await ctx.send(sender, text_msg(f"Sorry, I couldn't handle that because of {friendly_error(e)}. Nothing was started or charged."))
 
         @chat.on_message(ChatAcknowledgement)
         async def _ack(ctx: Context, sender: str, msg: ChatAcknowledgement):
@@ -562,8 +568,13 @@ class EvoAgent:
             if isinstance(e, NeedsReconciliation):
                 out = WorkOutput(status="needs_reconciliation", summary=str(e))
             else:
-                ctx.logger.error(traceback.format_exc())
-                out = WorkOutput(status=TaskStatus.FAILED.value, summary=f"{self.spec.name} failed: {e}")
+                from .sanitize import friendly_error
+
+                if type(e).__name__ in EXPECTED_ERRORS:
+                    ctx.logger.warning(f"{self.spec.name}: {type(e).__name__}: {str(e)[:200]}")
+                else:
+                    ctx.logger.error(traceback.format_exc())
+                out = WorkOutput(status=TaskStatus.FAILED.value, summary=f"Couldn't finish this step: {friendly_error(e)}.")
         finally:
             self._active -= 1
         mode = store.kv_get(f"chaos:{self.skill}") if config.flag("EVORYN_CHAOS", False) else None

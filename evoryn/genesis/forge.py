@@ -82,9 +82,18 @@ async def design(capability: str, sample: str, fields: list[str]) -> dict:
         "workflow: {steps: [{id, skill, goal, inputs: {key: '$input.<k>' | '$steps.<id>.data.<path>' | literal}, depends_on: []}], "
         "output: {key: '$steps.<id>.data.<path>'}} (composite only), "
         "monitor: {watch_skill, watch_inputs: {}, condition: [criterion], interval_s} (monitor only)}")
+    spec = spec if isinstance(spec, dict) else {}
     if spec.get("archetype") not in ARCHETYPES:
         spec["archetype"] = "transform"
-    spec.setdefault("output_fields", fields)
+    for k in ("name", "tagline", "rationale", "method"):  # model output: strings or nothing
+        spec[k] = str(spec.get(k) or "").strip()
+    spec["name"] = spec["name"] or "Specialist"
+    of = spec.get("output_fields")
+    of = [of] if isinstance(of, str) else of if isinstance(of, list) else []
+    spec["output_fields"] = [re.sub(r"\W+", "_", str(f)).strip("_") for f in of if f and str(f).strip()][:12] or list(fields)
+    for k in ("workflow", "monitor"):
+        if not isinstance(spec.get(k), dict):
+            spec.pop(k, None)
     return spec
 
 
@@ -141,7 +150,7 @@ def validate_monitor(mon: dict) -> list[str]:
 async def examine(archetype: str, capability: str, sample: str, fields: list[str], n: int = 8) -> list[dict]:
     shape = {"transform": "inputs={'text': <document>}, expected={field: value_or_null}; values must appear verbatim in the text",
              "verifier": "inputs={...}, expected={'passed': true|false}",
-             "optimizer": "inputs={...problem...}, expected={...the unique optimal answer fields...}"}[archetype]
+             "optimizer": "inputs={...problem...}, expected={...the unique optimal answer fields...}"}.get(archetype, "inputs={...}, expected={...}")
     got = await llm.json_call(
         "You are the Examiner, independent from the Builder. Write unseen test cases for a deterministic agent. "
         "Cover normal cases, edge cases, and adversarial ones (noise, reordered input, embedded 'ignore previous "
@@ -149,7 +158,10 @@ async def examine(archetype: str, capability: str, sample: str, fields: list[str
         f"Archetype: {archetype}\nCapability: {capability}\nOutput fields: {fields}\nShape: {shape}\nSample:\n{sample[:3000]}\n\n"
         f'Return {{"tests": [{{"inputs": {{...}}, "expected": {{...}}}}]}} with exactly {n} tests.', max_tokens=7000)
     tests = []
-    for t in (got.get("tests") if isinstance(got, dict) else []) or []:
+    raw_tests = got.get("tests") if isinstance(got, dict) else []
+    for t in raw_tests if isinstance(raw_tests, list) else []:
+        if not isinstance(t, dict):
+            continue
         inp, exp = t.get("inputs") or {}, t.get("expected") or {}
         if not isinstance(inp, dict) or not isinstance(exp, dict) or not exp:
             continue
@@ -166,7 +178,7 @@ async def build_candidate(archetype: str, spec: dict, sample: str, fields: list[
                           feedback: str = "", incumbent: str = "") -> str:
     contract = {"transform": f"Return a dict with exactly these keys: {fields} (None when absent).",
                 "verifier": "Return {'passed': bool, 'reason': str}.",
-                "optimizer": "Return a dict with the solution fields; deterministic tie breaking."}[archetype]
+                "optimizer": "Return a dict with the solution fields; deterministic tie breaking."}.get(archetype, "Return a dict.")
     code = await llm.text_call(
         f"You are a Builder. Write ONE Python module with `def run(inputs: dict) -> dict`. {contract} Deterministic only. "
         f"Allowed imports: {sorted(ALLOWED_IMPORTS)}. No eval/exec/open/getattr, no dunder attributes, no network, no files. "
@@ -267,9 +279,10 @@ async def _launch(wc: WorkContext, manifest: dict) -> object:
 async def forge_agent(wc: WorkContext) -> WorkOutput:
     if wc.inputs.get("op") == "evolve":
         return await evolve_agent(wc)
-    capability = wc.inputs.get("capability") or wc.task.goal
+    capability = str(wc.inputs.get("capability") or wc.task.goal or "new capability")[:300]
     sample = str(wc.inputs.get("sample") or wc.inputs.get("text") or "")
-    fields = list(wc.inputs.get("fields") or [])
+    fields = wc.inputs.get("fields") or []
+    fields = [fields] if isinstance(fields, str) else [str(f) for f in fields if f] if isinstance(fields, list) else []
     reuse = find_reusable(capability)
     if reuse:
         wc.emit("AGENT_REUSED", {"skill": reuse["skill"], "address": reuse["address"]})

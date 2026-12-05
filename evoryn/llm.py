@@ -83,7 +83,7 @@ def _apply(kw: dict, fix: str) -> None:
         kw.pop(fix)
 
 
-async def json_call(system: str, user: str, temperature: float = 0.2, max_tokens: int = 2500) -> Any:
+async def _json_call_raw(system: str, user: str, temperature: float = 0.2, max_tokens: int = 2500) -> Any:
     client, _ = _clients()
     kwargs: dict[str, Any] = dict(
         model=_model(),
@@ -98,7 +98,7 @@ async def json_call(system: str, user: str, temperature: float = 0.2, max_tokens
     return _extract_json(resp.choices[0].message.content or "{}")
 
 
-async def text_call(system: str, user: str, temperature: float = 0.4, max_tokens: int = 1200) -> str:
+async def _text_call_raw(system: str, user: str, temperature: float = 0.4, max_tokens: int = 1200) -> str:
     client, _ = _clients()
     resp = await _create(client, dict(
         model=_model(),
@@ -109,7 +109,7 @@ async def text_call(system: str, user: str, temperature: float = 0.4, max_tokens
     return (resp.choices[0].message.content or "").strip()
 
 
-async def web_search(query: str, instructions: str = "") -> dict:
+async def _web_search_raw(query: str, instructions: str = "") -> dict:
     """Live web search through the OpenAI Responses API. Returns answer text and real citations."""
     _, oa = _clients()
     if oa is None:
@@ -155,3 +155,48 @@ def available() -> bool:
         return True
     except LLMUnavailable:
         return False
+
+
+# ----------------------------------------------------------------------------- public, shape guaranteed
+# Everything outside this module calls these. They never hand back a shape the caller didn't ask for: a model that
+# answers with prose instead of JSON gets one retry, then the call fails cleanly (callers turn that into a friendly
+# message); search results always have a string answer and a list of {url, title} with real http(s) URLs.
+
+
+async def json_call(system: str, user: str, temperature: float = 0.2, max_tokens: int = 2500) -> Any:
+    last: Exception | None = None
+    for _ in range(2):
+        try:
+            r = await _json_call_raw(system, user, temperature=temperature, max_tokens=max_tokens)
+        except LLMUnavailable:
+            raise
+        except (ValueError, TypeError) as e:  # not JSON (json.JSONDecodeError is a ValueError)
+            last = e
+            continue
+        return r if isinstance(r, (dict, list)) else {}
+    raise LLMUnavailable(f"model did not return JSON ({type(last).__name__})")
+
+
+async def text_call(system: str, user: str, temperature: float = 0.4, max_tokens: int = 1200) -> str:
+    r = await _text_call_raw(system, user, temperature=temperature, max_tokens=max_tokens)
+    return r.strip() if isinstance(r, str) else ""
+
+
+def clean_search(r: Any) -> dict:
+    r = r if isinstance(r, dict) else {}
+    answer = r.get("answer") if isinstance(r.get("answer"), str) else ""
+    cites, seen = [], set()
+    for c in r.get("citations") if isinstance(r.get("citations"), list) else []:
+        if not isinstance(c, dict):
+            continue
+        url = c.get("url") if isinstance(c.get("url"), str) else ""
+        if not url.startswith(("http://", "https://")) or url in seen:
+            continue
+        seen.add(url)
+        title = c.get("title") if isinstance(c.get("title"), str) and c.get("title") else url
+        cites.append({"url": url, "title": title[:200]})
+    return {"answer": answer.strip(), "citations": cites}
+
+
+async def web_search(query: str, instructions: str = "") -> dict:
+    return clean_search(await _web_search_raw(query, instructions))

@@ -86,6 +86,7 @@ python tests/test_p0.py           # 45 audit regression checks: grants, payments
 python tests/test_v2.py           # 42 acceptance checks: runtime, verification, market, payments, Genesis, memory, dashboard
 python tests/test_adversarial.py  # 30 checks: sandbox escapes, injection, consent, budget, card schemas
 python tests/test_v5.py           # 38 checks from the v4 audit: crash windows, simulated vs real money, invoices, approved intents, entailment, direct hire
+python demos/stress.py            # chaos test: a deliberately messy model through every agent; fails on any error, raw text or repeat in chat
 python tests/test_v4.py           # 25 checks from the v3 audit: exact transfers, claim support, mailbox readback, direct hire, bookings, money
 python demos/missions.py          # Missions A, B, C + assistant, end to end with a simulated ASI:One user
 ```

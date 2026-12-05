@@ -102,6 +102,48 @@ def catalog() -> list[dict]:
     return out
 
 
+PAY_LABEL = {
+    "settled_onchain": "paid in testnet FET ✅", "settled_test": "Stripe test charge (not real money)",
+    "settled_simulated": "simulated credit (no money moved)", "released": "not paid (not verified)", "reserved": "on hold",
+    "payment_pending": "payment in progress", "submitting": "payment in progress", "submitted": "payment in progress",
+    "provider_confirmed": "payment sent, waiting for the agent to confirm", "settlement_unknown": "payment being double checked",
+    "manual_reconciliation": "payment needs a manual check", "disputed": "payment disputed by the agent",
+    "failed": "not paid (payment failed, nothing sent)", "failed_no_transfer": "not paid (nothing was sent)",
+    "held_awaiting_provider": "payment held until the provider confirms", "none": "", "": ""}
+
+
+PROOF_KIND = {"web_citation": "source", "email_sent": "email sent", "email_found": "email found", "sms_sent": "text sent",
+              "call_completed": "call", "booking_confirmed": "booking", "document": "document", "computation": "calculation",
+              "transaction": "payment", "osm_place": "map listing", "breach_api": "breach database", "calendar_ics": "calendar file",
+              "sandbox_action": "sandbox action", "test_report": "test report", "registration": "agent registration"}
+
+
+def _proof_ref(e: dict) -> str:
+    """Human readable proof: a link, a short id, or a file name; never a local path."""
+    kind = PROOF_KIND.get(e.get("kind"), str(e.get("kind", "proof")).replace("_", " "))
+    ref = str(e.get("ref") or "")
+    if ref.startswith("http"):
+        title = str((e.get("detail") or {}).get("title") or "").strip()
+        return f"{kind}: [{(title or ref)[:70]}]({ref})"
+    if "/" in ref:
+        ref = ref.rsplit("/", 1)[-1].split("_", 1)[-1]
+    return f"{kind}: `{ref[:60]}`"
+
+
+def sanitize_num(v) -> float:
+    from ..sanitize import num
+
+    return num(v, 0.0)
+
+
+def pay_label(state, amount=0.0) -> str:
+    s = str(state or "")
+    base = PAY_LABEL.get(s, s.replace("_", " "))
+    if s in {"settled_onchain", "settled_test", "settled_simulated"} and amount:
+        base = f"{base} · {float(amount):g} FET"
+    return base
+
+
 def _norm_row(r: dict) -> dict:
     """Rows from older runs or crashed steps may lack display fields; fill them so a receipt can always be written."""
     r = dict(r or {})
@@ -351,30 +393,49 @@ class EvorynCore(EvoAgent):
         job_id = new_id("job")
         store.save_job(job_id, sender, JobStatus.DRAFT.value, {"outcome": text[:200], "budget_fet": 0})
         store.emit(job_id, "evoryn", "GOAL_RECEIVED", {"text": text[:500], "origin": origin})
-        await ctx.send(sender, text_msg("Got it. Drafting an outcome contract and checking who can do it…"))
         tags = sorted({t for a in catalog() for t in (a["tags"] or [])})
         grants.root(sender, job_id, self.address, [], 0.0)  # planning authority: may consult Guardian, may not spend or contact
-        raw = await llm.json_call(PLANNER_SYSTEM, f"Catalog:\n{json.dumps(catalog())}\nMarket capability tags: {tags}\n"
-                                                  f"Connected integrations: {json.dumps(config.capabilities())}\n"
-                                                  f"User's saved context: {json.dumps(memory.context_for(sender))}\n"
-                                                  f"Today: {datetime.now():%Y-%m-%d %A}\n\nUser message:\n{text}", max_tokens=3500)
-        if raw.get("type") == "chat":
+        from .. import sanitize
+
+        prompt = (f"Catalog:\n{json.dumps(catalog())}\nMarket capability tags: {tags}\n"
+                  f"Connected integrations: {json.dumps(config.capabilities())}\n"
+                  f"User's saved context: {json.dumps(memory.context_for(sender))}\n"
+                  f"Today: {datetime.now():%Y-%m-%d %A}\n\nUser message:\n{text}")
+        raw = None
+        for attempt in range(2):  # one retry: models occasionally return text that isn't JSON
+            try:
+                raw = await llm.json_call(PLANNER_SYSTEM, prompt, max_tokens=3500)
+                break
+            except Exception as e:
+                ctx.logger.warning(f"planner attempt {attempt + 1} failed: {type(e).__name__}: {e}")
+        if raw is None:
+            store.save_job(job_id, sender, JobStatus.CANCELLED.value, {"outcome": text[:200], "budget_fet": 0})
+            await ctx.send(sender, text_msg("I couldn't put a plan together just now (the AI service didn't answer cleanly). "
+                                            "Nothing was started or charged. Please send that again in a moment."))
+            return
+        known_skills = {a["skill"] for a in store.agents()}
+        raw = sanitize.planner_output(raw, text, known_skills, set(tags))
+        if raw["type"] == "chat":
+            store.save_job(job_id, sender, JobStatus.CANCELLED.value, {"outcome": text[:200], "budget_fet": 0})
             await ctx.send(sender, text_msg(raw.get("reply") or self._intro()))
             return
+        await ctx.send(sender, text_msg("Got it. Drafting an outcome contract and checking who can do it…"))
         review = await self.call(ctx, "guardian", "review contract", {"contract": raw, "user_text": text, "standing": store.standing(sender)}, job_id)
         rd = loads(review.data_json, {}) or {}
-        raw["plan"] = [s for s in (rd.get("plan", raw.get("plan")) or []) if isinstance(s, dict)]
-        for i, s in enumerate(raw["plan"]):  # model output may omit ids or send nulls
-            s["step_id"] = str(s.get("step_id") or f"s{i + 1}")
-            s["goal"] = str(s.get("goal") or s.get("capability") or s.get("skill") or "step")
-        est = float(rd.get("estimated_cost") or 0)
-        budget = max(float(raw.get("budget_fet") or 3), round(est * 1.5 + 0.49), 3)
+        if isinstance(rd.get("plan"), list) and rd["plan"]:
+            raw = sanitize.planner_output({**raw, "plan": rd["plan"]}, text, known_skills | {s["skill"] for s in rd["plan"]
+                                                                                            if isinstance(s, dict) and str(s.get("skill", "")).startswith("genesis:")}, set(tags))
+            if raw["type"] == "chat":
+                await ctx.send(sender, text_msg(self._intro()))
+                return
+        est = sanitize.num(rd.get("estimated_cost"), 0.0, 0, 100)
+        budget = max(raw["budget_fet"], round(est * 1.5 + 0.49), 3)
         contract = OutcomeContract(
-            job_id=job_id, user_goal=text[:4000], outcome=raw.get("outcome", text[:200]),
-            success_criteria=[{"criterion_id": f"c{i + 1}", **c} for i, c in enumerate(raw.get("success_criteria") or [{"description": "outcome delivered"}])],
-            scope=raw.get("scope") or [], exclusions=raw.get("exclusions") or [], budget_fet=budget,
-            approvals_required=list(dict.fromkeys((raw.get("approvals_required") or []) + [f"Contact {t}" for t in rd.get("targets", [])])),
-            plan=raw["plan"], missing_info=raw.get("missing_info") or [], status=JobStatus.AWAITING_CONSENT)
+            job_id=job_id, user_goal=text[:4000], outcome=raw["outcome"],
+            success_criteria=[{"criterion_id": f"c{i + 1}", **c} for i, c in enumerate(raw["success_criteria"])],
+            scope=raw["scope"], exclusions=raw["exclusions"], budget_fet=budget,
+            approvals_required=list(dict.fromkeys(raw["approvals_required"] + [f"Contact {t}" for t in rd.get("targets", []) if isinstance(t, str)])),
+            plan=raw["plan"], missing_info=raw["missing_info"], status=JobStatus.AWAITING_CONSENT)
         if any((s.skill or "").startswith("genesis:") for s in contract.plan):
             contract.approvals_required.append("Build a new specialist agent if none can do a step (isolated, tested, from this budget)")
         store.save_job(job_id, sender, contract.status.value, contract.model_dump())
@@ -395,7 +456,7 @@ class EvorynCore(EvoAgent):
             if s.capability and not s.skill:
                 bidders = [a for a in store.agents() if s.capability in (a["manifest"].get("capability_tags") or [])]
                 prices = [float(a["manifest"].get("price_fet", 0)) for a in bidders] or [1.0]
-                crew.append({"skill": f"market:{s.capability}", "name": f"Best bid for {s.capability} ({len(bidders)} bidders)", "price_fet": max(prices)})
+                crew.append({"skill": f"market:{s.capability}", "name": f"Best bid for {s.capability} ({len(bidders)} bidder{'' if len(bidders) == 1 else 's'})", "price_fet": max(prices)})
                 continue
             a = store.agent(s.skill)
             crew.append({"skill": s.skill, "name": a["name"].replace("EVORYN ", "") if a else "New agent (Genesis)",
@@ -413,7 +474,7 @@ class EvorynCore(EvoAgent):
                 out.append(d)
         return out[:1]
 
-    async def _send_contract(self, ctx: Context, sender: str, contract: OutcomeContract):
+    async def _send_contract(self, ctx: Context, sender: str, contract: OutcomeContract, updated: str = ""):
         sess = store.get_session(sender)
         drafts = self._booking_drafts(contract, sess)
         sess["intents"] = drafts  # exactly what the card shows is what gets frozen on approval
@@ -436,6 +497,9 @@ class EvorynCore(EvoAgent):
         issues = [i for i in store.get_session(sender).get("guardian", []) if "removed" in i or "injection" in i or "instructions" in i]
         if issues:
             note += "\n\n**Guardian:** " + "; ".join(issues[:4])
+        if updated:  # same contract, one term changed: don't repeat the whole plan
+            await ctx.send(sender, text_msg(f"{updated}{booking_note}", cards.contract_review(contract, crew)))
+            return
         await ctx.send(sender, text_msg(
             f"**Outcome:** {contract.outcome}\n\n**Plan**\n{steps}\n\n**Budget cap:** {contract.budget_fet:g} FET. Agents get paid only when "
             f"their outcome is verified.{note}{booking_note}", cards.contract_review(contract, crew)))
@@ -521,7 +585,8 @@ class EvorynCore(EvoAgent):
             store.set_session(sender, sess)
             store.emit(job_id, "evoryn", "SUBSTITUTION_APPROVED", {"instead_of": req})
             job = store.get_job(job_id)
-            return await self._send_contract(ctx, sender, OutcomeContract(**job["contract"]))
+            return await self._send_contract(ctx, sender, OutcomeContract(**job["contract"]),
+                                             updated="Okay. Here's the updated contract with that change; approve it to start.")
         if action == "reject":
             sess["stage"] = "idle"
             store.set_session(sender, sess)
@@ -540,8 +605,16 @@ class EvorynCore(EvoAgent):
         job_id = sess.get("job_id")
         store.kv_set(f"cancel:{job_id}", True)
         store.kv_set(f"approved:{job_id}", [])  # consent revoked: no further outside contact
+        if not job_id or sess.get("stage") not in {"running", "consent", "details", "payment"}:
+            await ctx.send(sender, text_msg("Nothing is running right now, so there's nothing to stop."))
+            return
         store.emit(job_id or "", "evoryn", "CONSENT_REVOKED", {})
-        await ctx.send(sender, text_msg("Stopped. Consent revoked: no new actions will start. Anything already done stays in the receipt."))
+        if sess.get("stage") != "running":
+            sess["stage"] = "idle"
+            store.set_session(sender, sess)
+            await ctx.send(sender, text_msg("Cancelled. That contract never started, so nothing was sent or spent."))
+            return
+        await ctx.send(sender, text_msg("Stopped. No new actions will start; anything already done stays in the receipt."))
 
     # ------------------------------------------------------------------ execution (durable)
 
@@ -572,8 +645,13 @@ class EvorynCore(EvoAgent):
         try:
             await self._execute(ctx, sender, c)
         except Exception as e:
+            from ..sanitize import friendly_error
+
             ctx.logger.error(traceback.format_exc())
-            await ctx.send(sender, text_msg(f"I hit an internal error ({e}). The job is saved and will resume; nothing unverified was paid."))
+            job = store.get_job(c.job_id) or {}
+            store.save_job(c.job_id, sender, JobStatus.FAILED.value, job.get("contract") or {})
+            await ctx.send(sender, text_msg(f"I had to stop **{c.outcome}** because of {friendly_error(e)}. Nothing unverified was paid; "
+                                            "anything already done is in the receipt. Send the request again to retry."))
         finally:
             self._live.discard(c.job_id)
 
@@ -622,17 +700,25 @@ class EvorynCore(EvoAgent):
                 row = await self._recover(ctx, sender, step, inputs, row, job_id)
             return row
 
+        sent_lines: set[str] = set()
+
         async def on_done(step: dict, row: dict):
             row = _norm_row(row)
             icon = {"verified": "✅", "awaiting_external": "⏳", "blocked": "⛔", "rejected": "❌", "unverified": "❔",
                     "failed": "⚠️", "cancelled": "⏹", "needs_reconciliation": "🔁"}.get(row["status"], "•")
             cl = row.get("claims") or {}
-            pay = str(cl.get("payment", "none"))
-            tag = {"settled_onchain": f" · {row.get('amount', 0):g} {'testnet ' if config.NETWORK == 'testnet' else ''}FET transferred on chain", "settled_test": f" · Stripe test charge {row.get('amount', 0):g}",
-                   "settled_simulated": f" · simulated credit {row.get('amount', 0):g} (no money moved)"}.get(pay, f" · {pay.replace('_', ' ')}")
+            lbl = pay_label(cl.get("payment"), row.get("amount", 0))
+            tag = f" · {lbl}" if lbl else ""
             if cl.get("outcome_verified") and not cl.get("target_outcome"):
                 tag += " · service done, your goal still waiting on others"
-            await ctx.send(sender, text_msg(f"{icon} **{row.get('name', step.get('skill'))}**: {row['summary'][:600]}{tag}"))
+            summary = (row.get("summary") or "").strip() or "finished"
+            line = f"{icon} **{row['name']}**: {summary[:600]}{tag}"
+            if line in sent_lines:  # the same agent on two steps: say which step, never repeat a line verbatim
+                line = f"{icon} **{row['name']}** ({str(step.get('goal') or step.get('step_id'))[:70]}): {summary[:600]}{tag}"
+            if line in sent_lines:
+                return
+            sent_lines.add(line)
+            await ctx.send(sender, text_msg(line))
 
         done = await runner.run(step_fn, on_done, cancelled=lambda: bool(store.kv_get(f"cancel:{job_id}")))
         await self._finish(ctx, sender, c, done)
@@ -656,8 +742,14 @@ class EvorynCore(EvoAgent):
                 return new
         tags = m.get("capability_tags") or []
         cap = step.get("capability") or (tags[0] if tags else None)
+        exclude = {skill}
+        if not step.get("capability") and cap:
+            # a named agent failed: only true substitutes (same PRIMARY capability) may take over, never a neighbour
+            # that merely shares a secondary tag (a breach lookup is not a device lockdown)
+            exclude |= {a["skill"] for a in store.agents() if cap in (a["manifest"].get("capability_tags") or [])
+                        and (a["manifest"].get("capability_tags") or [None])[0] != cap}
         if cap and row["status"] in {"rejected", "unverified", V.FAILED.value}:
-            res = await self.hire_best(ctx, cap, step["goal"], inputs, job_id, criteria=step.get("criteria"), exclude={skill})
+            res = await self.hire_best(ctx, cap, step["goal"], inputs, job_id, criteria=step.get("criteria"), exclude=exclude)
             if res.status != V.CAPABILITY_GAP.value:
                 new = self._row(step, res)
                 new["recovery"] = {"kind": "rebid", "excluded": skill, "from": attempts}
@@ -728,15 +820,23 @@ class EvorynCore(EvoAgent):
         except Exception:
             wrap = f"{len(verified)} verified, {len(pending)} waiting, {len(blocked)} blocked."
         carousel_rows = [{"task_id": r.get("task_id", r["step"]), "name": r["name"], "status": r["status"], "summary": r["summary"],
-                          "paid": r.get("price", 0), "proof": ", ".join(f"{e['kind']}:{e.get('check', '?')}" for e in r.get("evidence", [])[:3])} for r in rows]
+                          "paid": r.get("price", 0), "pay_badge": {"settled_onchain": f"{r.get('amount', 0):g} testnet FET",
+                                                                    "settled_test": "Stripe test", "settled_simulated": "simulated credit"}.get(
+                              str((r.get("claims") or {}).get("payment")), "not paid"),
+                          "proof": ", ".join(f"{PROOF_KIND.get(e.get('kind'), e.get('kind'))}: {e.get('check', '?')}" for e in r.get("evidence", [])[:3])}
+                         for r in rows]
         mv = money_view
-        claims_line = (f"Executed {claims_summary['executed']}/{len(rows)} · provider confirmed {claims_summary['provider_confirmed']} · "
-                       f"service verified {claims_summary['outcome_verified']} · your goal reached {claims_summary['target_outcome']} · "
-                       + (f"testnet FET transferred {mv['test_token_transferred']:g} (test tokens, not revenue)" if config.NETWORK == "testnet"
-                        else f"FET paid on chain {mv['real_fet_paid']:g}")
-                       + (f" · Stripe test charges {mv['stripe_test_charges']:g}" if mv['stripe_test_charges'] else "")
-                       + (f" · simulated credits {mv['simulated_credits']:g} (no money moved)" if mv['simulated_credits'] else ""))
-        await ctx.send(sender, text_msg(f"**{status.value.replace('_', ' ').title()}.** {wrap}\n\n_{claims_line}_",
+        money = [f"{mv['test_token_transferred']:g} testnet FET paid" if mv["test_token_transferred"] else "",
+                 f"{mv['real_fet_paid']:g} FET paid on chain" if config.NETWORK != "testnet" and mv["real_fet_paid"] else "",
+                 f"{mv['stripe_test_charges']:g} in Stripe test charges" if mv["stripe_test_charges"] else "",
+                 f"{mv['simulated_credits']:g} in simulated credits (no money moved)" if mv["simulated_credits"] else ""]
+        money = [m for m in money if m] or ["nothing paid"]
+        claims_line = (f"{len(rows)} step{'s' if len(rows) != 1 else ''}: {claims_summary['executed']} done, "
+                       f"{claims_summary['provider_confirmed']} confirmed by the provider, {claims_summary['outcome_verified']} verified · "
+                       + " · ".join(money))
+        headline = {"verified_complete": "Done ✅", "partially_verified": "Partly done", "awaiting_external": "Waiting on others ⏳",
+                    "blocked": "Couldn't finish"}.get(status.value, status.value.replace("_", " ").capitalize())
+        await ctx.send(sender, text_msg(f"**{headline}.** {wrap}\n\n_{claims_line}_",
                                         cards.outcome_receipt(job_id, c.outcome, verified, pending, blocked, spend, simulated)))
         await ctx.send(sender, text_msg("Tap any agent to see its proof.", cards.crew_carousel(carousel_rows)))
 
@@ -777,11 +877,11 @@ class EvorynCore(EvoAgent):
             await ctx.send(sender, text_msg("I don't have that task in this conversation."))
             return
         icon = {"confirmed": "✅", "unconfirmed": "❔", "failed": "❌", "simulated": "🧪"}
-        lines = [f"- `{e['kind']}` **{str(e['ref'])[:90]}** {icon.get(e.get('check'), '')} {e.get('check', '')} {e.get('verified_note', '')}"
+        lines = [f"- {_proof_ref(e)} {icon.get(e.get('check'), '')} {e.get('check', '')} {e.get('verified_note', '')}".rstrip()
                  for e in r.get("evidence", [])]
         cl = r.get("claims") or {}
-        claims = (f"executed {'✓' if cl.get('executed') else '✗'} · provider confirmed {'✓' if cl.get('provider_confirmed') else '✗'} · "
-                  f"outcome verified {'✓' if cl.get('outcome_verified') else '✗'} · payment {cl.get('payment', 'none')}")
+        claims = (f"done {'✓' if cl.get('executed') else '✗'} · provider confirmed {'✓' if cl.get('provider_confirmed') else '✗'} · "
+                  f"verified {'✓' if cl.get('outcome_verified') else '✗'}" + (f" · {pay_label(cl.get('payment'))}" if pay_label(cl.get('payment')) else ""))
         await ctx.send(sender, text_msg(f"**{r['name']}** ({r['status']})\n{r['summary']}\n\n_{claims}_\n\n" + ("\n".join(lines) or "_No evidence attached._")))
 
     async def _proof_all(self, ctx: Context, sender: str, job_id: str):
@@ -789,27 +889,33 @@ class EvorynCore(EvoAgent):
         out = []
         for tid, r in res.items():
             for e in r.get("evidence", [])[:4]:
-                out.append(f"- **{r['name']}** `{e['kind']}` {str(e['ref'])[:80]} · {e.get('check', 'unchecked')}")
-        await ctx.send(sender, text_msg("**All proof for " + job_id + "**\n" + ("\n".join(out) or "_Nothing yet._")))
+                out.append(f"- **{r['name']}** {_proof_ref(e)} · {e.get('check', 'unchecked')}")
+        await ctx.send(sender, text_msg("**All proof for your last job**\n" + ("\n".join(out) or "_No proof yet: nothing has finished._")))
 
     async def _ledger(self, ctx: Context, sender: str, job_id: str):
         rows = store.payments(job_id)
         lines = []
         for p in rows:
             tx = p["tx_ref"] or ""
-            url = chain.explorer_url(tx) if tx else ""
-            label = {"settled_onchain": "settled on chain ✅", "settled_test": "settled in Stripe TEST mode (not real money)",
-                     "settled_simulated": "SIMULATED (no money moved)", "released": "released, not paid"}.get(p["state"], p["state"])
-            lines.append(f"- **{p['payee']}** {p['amount']:g} FET · {label} · {p['rail']}" + (f" · [proof]({url})" if url else ""))
+            url = chain.explorer_url(tx) if tx and not tx.startswith("SIM") else ""
+            who = ((store.agent(p["payee"]) or {}).get("name") or p["payee"]).replace("EVORYN ", "")
+            lines.append(f"- **{who}** {float(p['amount']):g} FET · {pay_label(p['state'])}" + (f" · [proof]({url})" if url else ""))
         spend = store.job_spend(job_id)
-        cap = store.kv_get(f"budget:{job_id}", 0)
-        await ctx.send(sender, text_msg(f"**Money trail for {job_id}** (cap {cap:g} FET)\n" + ("\n".join(lines) or "_No payments._") +
-                                        f"\n\nOn chain {spend.get('settled_onchain', 0):g} FET · Stripe test {spend.get('settled_test', 0):g} · "
-                                        f"simulated {spend.get('settled_simulated', 0):g} · released {spend.get('released', 0):g}"))
+        cap = sanitize_num(store.kv_get(f"budget:{job_id}", 0))
+        parts = [f"{label} {spend.get(k, 0):g} FET" for k, label in (("settled_onchain", "paid in testnet FET"), ("settled_test", "Stripe test"),
+                                                                     ("settled_simulated", "simulated")) if spend.get(k)]
+        await ctx.send(sender, text_msg(f"**Money trail** (budget cap {cap:g} FET)\n" + ("\n".join(lines) or "_No payments yet._") +
+                                        ("\n\n" + " · ".join(parts) if parts else "")))
 
     async def _status(self, ctx: Context, sender: str, job_id: str):
-        evs = store.events(job_id)[-8:]
-        await ctx.send(sender, text_msg("**Latest**\n" + "\n".join(f"- {e['agent']}: {e['type']}" for e in evs)))
+        job = store.get_job(job_id) or {}
+        rows = store.tasks(job_id)
+        icon = {"verified": "✅", "awaiting_external": "⏳", "blocked": "⛔", "rejected": "❌", "unverified": "❔", "failed": "⚠️",
+                "running": "🔄", "pending": "•", "cancelled": "⏹"}
+        lines = [f"{icon.get(r.get('status'), '•')} {((r.get('step') or {}).get('goal') or r.get('step_id') or 'step')[:90]} · {str(r.get('status') or 'pending').replace('_', ' ')}"
+                 for r in rows]
+        title = (job.get("contract") or {}).get("outcome") or "your job"
+        await ctx.send(sender, text_msg(f"**{title}** · {str(job.get('status') or '').replace('_', ' ')}\n" + ("\n".join(lines) or "_No steps yet._")))
 
     def _intro(self) -> str:
         names = ", ".join(a["name"].replace("EVORYN ", "") for a in store.agents() if a["skill"] not in INFRA_SKILLS)

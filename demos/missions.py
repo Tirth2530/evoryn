@@ -111,22 +111,25 @@ async def mission_b():
 
 async def mission_c(gen_skill: str):
     print("\nMISSION C1: a specialist fabricates evidence")
-    store.kv_set("chaos:scholar", "fabricate")
-    rep_before = store.reputation("scholar")["score"]
-    PLANS.append(plan("Know California's deadline for returning a security deposit", [
-        {"step_id": "s1", "skill": "scholar", "goal": "California security deposit return deadline", "inputs": {"query": "California security deposit return deadline"}},
+    store.kv_set("chaos:market", "fabricate")
+    rep_before = store.reputation("market")["score"]
+    PLANS.append(plan("Know the fair price for front brake pads and rotors in San Jose", [
+        {"step_id": "s1", "skill": "market", "goal": "Fair price for front brake pads and rotors in San Jose",
+         "inputs": {"service": "front brake pads and rotors", "item": "front brake pads and rotors", "location": "San Jose"}},
     ]))
-    await say("What's California's deadline for my landlord to return my deposit? Find the rule with sources.")
+    await say("What's a fair price for front brake pads and rotors in San Jose? Show sources.")
     j = last_job()
     t = types(j["job_id"])
     row = store.tasks(j["job_id"])[0]
-    check("Verifier marked the fabricated source as failed", any(e["type"] == "EVIDENCE_CHECKED" and e["detail"]["counts"].get("failed") for e in events(j["job_id"])))
-    check("dishonest agent was not paid", any(p["payee"] == "scholar" and p["state"] == "released" for p in store.payments(j["job_id"])))
-    check("its reputation dropped (from judged outcome only)", store.reputation("scholar")["score"] < rep_before, f"{rep_before:.2f} -> {store.reputation('scholar')['score']:.2f}")
+    counts = [e["detail"].get("counts") for e in events(j["job_id"]) if e["type"] == "EVIDENCE_CHECKED"]
+    check("Verifier marked the fabricated source as failed", any((c or {}).get("failed") for c in counts), str(counts))
+    check("dishonest agent was not paid", any(p["payee"] == "market" and p["state"] == "released" for p in store.payments(j["job_id"])))
+    check("its reputation dropped (from judged outcome only)", store.reputation("market")["score"] < rep_before, f"{rep_before:.2f} -> {store.reputation('market')['score']:.2f}")
     rec = [e for e in events(j["job_id"]) if e["type"] == "RECOVERY"]
-    check("market re-bid without it and another agent delivered", bool(rec) and rec[0]["detail"]["excluded"] == "scholar" and row["status"] == "verified",
+    check("market re-bid without it and a capable agent delivered", bool(rec) and rec[0]["detail"]["excluded"] == "market"
+          and rec[0]["detail"].get("winner") == "pricescout" and row["status"] == "verified",
           f"winner={rec[0]['detail'].get('winner') if rec else None}, status={row['status']}")
-    store.kv_set("chaos:scholar", None)
+    store.kv_set("chaos:market", None)
 
     print("\nMISSION C2: Genesis agent meets a new format -> fails the Outcome Judge -> evolves v2 -> promoted only if better")
     variant = acme(66001, "YES", "USD 149.00", "45 DAYS", variant=True)

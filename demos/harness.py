@@ -93,7 +93,7 @@ async def fake_web_search(query: str, instructions: str = ""):
             "citations": [{"url": "https://www.courts.ca.gov/selfhelp-eviction-security-deposit.htm", "title": "CA Courts"}]}
 
 
-llm.web_search = fake_web_search
+llm._web_search_raw = fake_web_search
 
 # Cal.com fake with server side state, so the Verifier's readback is a separate lookup, not an echo
 from evoryn.tools import calcom  # noqa: E402
@@ -220,8 +220,8 @@ async def fake_text(system: str, user: str, **kw):
     return "Wrap up: verified items are done; anything waiting on others is marked as waiting."
 
 
-llm.json_call = fake_json
-llm.text_call = fake_text
+llm._json_call_raw = fake_json
+llm._text_call_raw = fake_text
 llm.available = lambda: True
 
 # ----------------------------------------------------------------------------- simulated ASI:One user

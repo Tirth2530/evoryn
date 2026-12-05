@@ -97,10 +97,12 @@ class JobRunner:
                      (SATISFIED | ({"awaiting_external"} if step.get("allow_pending") else set()))]
             async with self.sem:
                 if unmet:
-                    row = {"step": sid, "skill": step.get("skill"), "status": "blocked", "price": 0,
-                           "summary": f"Not started: prerequisite {', '.join(unmet)} did not reach a verified outcome"}
+                    row = {"step": sid, "skill": step.get("skill") or "", "status": "blocked", "price": 0,
+                           "name": step.get("goal") or step.get("capability") or sid,
+                           "summary": "Not started, because an earlier step it depends on wasn't verified"}
                 elif cancelled and cancelled():
-                    row = {"step": sid, "skill": step.get("skill"), "status": "cancelled", "summary": "Cancelled before it started", "price": 0}
+                    row = {"step": sid, "skill": step.get("skill") or "", "status": "cancelled", "summary": "Cancelled before it started", "price": 0,
+                           "name": step.get("goal") or step.get("capability") or sid}
                 else:
                     t = next(x for x in store.tasks(self.job_id) if x["step_id"] == sid)
                     store.update_task(self.job_id, sid, status="running", attempts=t["attempts"] + 1, started=time.time())
@@ -109,7 +111,7 @@ class JobRunner:
                         row = await step_fn({**step, "_idem": t["idem"]}, ctx_rows)
                     except Exception as e:  # a step crash is a failed step, never a crashed job
                         row = {"step": sid, "skill": step.get("skill") or "", "name": step.get("skill") or step.get("capability") or sid,
-                               "status": "failed", "summary": f"crashed: {type(e).__name__}: {e}", "price": 0, "amount": 0,
+                               "status": "failed", "summary": "Couldn't finish this step: an unexpected problem on my side (it's logged).", "price": 0, "amount": 0,
                                "claims": {}, "evidence": [], "data": {}}
                 status = row.get("status", "failed")
                 if status not in DONE_STATES:

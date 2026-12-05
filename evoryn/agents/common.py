@@ -28,8 +28,13 @@ async def params(wc: WorkContext, schema: dict[str, str], hint: str = "") -> dic
                 "phone numbers, emails, prices or confirmation codes. " + hint,
                 f"Parameters wanted (name: meaning):\n{json.dumps({k: schema[k] for k in missing}, indent=1)}\n\nSource:\n{source}")
             for k in missing:
-                if isinstance(got, dict) and got.get(k) not in (None, "", []):
-                    out[k] = got[k]
+                v = got.get(k) if isinstance(got, dict) else None
+                if isinstance(v, str):
+                    v = v.strip()
+                    if v.lower() in {"", "null", "none", "unknown", "n/a", "na", "not provided", "not specified"}:
+                        v = None
+                if isinstance(v, (str, int, float)) and not isinstance(v, bool) and v not in ("",):
+                    out[k] = v  # scalars only: a dict or list where a value belongs is not a value
         except Exception:
             pass
     # cheap deterministic fallbacks
@@ -115,8 +120,9 @@ def claims_from(answer: str, limit: int = 6) -> list[dict]:
 
 
 def citations_to_evidence(citations: list[dict], limit: int = 6, answer: str = "") -> list[Evidence]:
-    claims = claims_from(answer)
-    return [Evidence(kind="web_citation", ref=c["url"], detail={"title": c.get("title", ""), "claims": claims}) for c in citations[:limit]]
+    claims = claims_from(answer if isinstance(answer, str) else "")
+    good = [c for c in (citations if isinstance(citations, list) else []) if isinstance(c, dict) and str(c.get("url", "")).startswith("http")]
+    return [Evidence(kind="web_citation", ref=c["url"], detail={"title": str(c.get("title") or ""), "claims": claims}) for c in good[:limit]]
 
 
 def user_of(job_id: str) -> str:
@@ -140,3 +146,18 @@ def not_owner() -> WorkOutput:
                       summary="That needs an account connection. The connected email/phone accounts belong to the operator, so I "
                               "won't use them for anyone else. Nothing was sent or read.",
                       data={"missing_integration": "per-user account"})
+
+
+def usd(v) -> float | None:
+    """'$480', '480 USD', 480, None -> 480.0 or None. Never raises."""
+    from ..sanitize import num
+
+    x = num(v, -1.0, 0, 10_000_000)
+    return None if x < 0 else x
+
+
+def fmt_usd(v) -> str:
+    x = usd(v)
+    if x is None:
+        return "an unknown amount"
+    return f"${x:,.0f}" if x >= 100 or x == int(x) else f"${x:,.2f}"

@@ -90,12 +90,13 @@ def crew_carousel(results: list[dict]) -> MetadataContent:
     items = []
     for r in results[:10]:
         badge = {"verified": "success", "awaiting_external": "warning"}.get(r["status"], "info")
+        status_label = {"awaiting_external": "waiting", "needs_reconciliation": "checking"}.get(r["status"], r["status"].replace("_", " "))
         items.append(CarouselItem(
             id=r["task_id"],
             title=r["name"],
             subtitle=_short(r["summary"], 90),
-            badges=[CarouselBadge(label=r["status"].replace("_", " "), variant=badge),
-                    CarouselBadge(label=f"{r['paid']:g} FET", variant="info")],
+            badges=[CarouselBadge(label=status_label, variant=badge),
+                    CarouselBadge(label=r.get("pay_badge") or (f"{r['paid']:g} FET" if r.get("paid") else "not paid"), variant="info")],
             secondary_text=_short(r.get("proof", ""), 80),
             primary_cta=CtaAction(label="Show proof", selection={"action": "proof", "task_id": r["task_id"]}),
         ))
@@ -123,8 +124,9 @@ def outcome_receipt(job_id: str, outcome: str, verified: list[str], pending: lis
     if blocked:
         children.append(SectionNode(type="section", title=f"Blocked ({len(blocked)})",
                                     children=[ListNode(type="list", items=bullet_list(blocked, "blocked"))]))
-    money = (f"On chain {spend.get('settled_onchain', 0):g} FET  ·  Stripe test {spend.get('settled_test', 0):g}  ·  "
-             f"Simulated {spend.get('settled_simulated', 0):g}  ·  Released {spend.get('released', 0):g}  ·  Rail: {spend.get('rail', 'n/a')}")
+    parts = [(spend.get("settled_onchain", 0), "paid in testnet FET"), (spend.get("settled_test", 0), "in Stripe test charges"),
+             (spend.get("settled_simulated", 0), "in simulated credits (no money moved)"), (spend.get("released", 0), "held back (not verified, not paid)")]
+    money = "  ·  ".join(f"{float(v):g} FET {label}" if "FET" not in label else f"{float(v):g} {label}" for v, label in parts if v) or "Nothing paid"
     children.append(SectionNode(type="section", title="Money", children=[TextNode(type="text", value=money, style="muted")]))
     if simulated:
         children.append(TextNode(type="text", value="Sandbox (labeled): " + _short(", ".join(simulated), 200), style="muted"))
