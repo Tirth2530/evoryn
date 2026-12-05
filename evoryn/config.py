@@ -80,7 +80,7 @@ def capabilities() -> dict[str, bool]:
         "sms": bool(TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN and TWILIO_FROM_NUMBER),
         "voice": bool(TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN and TWILIO_FROM_NUMBER and OPENAI_API_KEY),
         "agentverse": bool(AGENTVERSE_API_KEY),
-        "stripe_test": env("STRIPE_SECRET_KEY").startswith("sk_test_"),
+        "stripe_test": env("STRIPE_SECRET_KEY").startswith(("sk_test_", "rk_test_")),
         "booking": bool(env("CALCOM_API_KEY") and env("CALCOM_EVENT_TYPE_ID")),
     }
 

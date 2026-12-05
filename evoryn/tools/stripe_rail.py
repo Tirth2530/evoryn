@@ -22,8 +22,8 @@ def key() -> str:
     k = config.env("STRIPE_SECRET_KEY")
     if not k:
         raise StripeRefused("STRIPE_SECRET_KEY not set")
-    if not k.startswith("sk_test_"):
-        raise StripeRefused("only Stripe TEST keys (sk_test_) are allowed; live keys are refused")
+    if not k.startswith(("sk_test_", "rk_test_")):  # secret or restricted TEST key; live keys never
+        raise StripeRefused("only Stripe TEST keys (sk_test_ or rk_test_) are allowed; live keys are refused")
     return k
 
 
