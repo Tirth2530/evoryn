@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 import re
 
@@ -179,7 +180,25 @@ async def launch(manifest: dict) -> EvoAgent:
         return REGISTRY[manifest["skill"]]
     n = len([a for a in store.agents() if a["generated"]])
     evo = EvoAgent(make_spec(manifest), port=None if config.USE_MAILBOX else config.BASE_PORT + 50 + n)
-    asyncio.get_running_loop().create_task(evo.agent.run_async())
+    # Start the agent's pieces ourselves. uagents' Agent.run_async() is meant to own the whole process: when it
+    # returns (immediately, for a mailbox agent whose mailbox doesn't exist yet) its cleanup cancels EVERY task in the
+    # event loop, which took the whole Bureau down each time Genesis launched an agent.
+    loop = asyncio.get_running_loop()
+    a = evo.agent
+    a.setup()
+
+    async def guarded(coro, what):
+        try:
+            await coro
+        except asyncio.CancelledError:
+            raise
+        except BaseException as e:  # noqa: BLE001  never let a new agent's failure stop the company
+            logging.getLogger("evoryn").warning(f"{manifest['name']}: {what} stopped: {type(e).__name__}: {e}")
+
+    if a._use_mailbox and a.mailbox_client is not None:
+        loop.create_task(guarded(a.mailbox_client.run(), "mailbox client"))
+    elif not a._use_mailbox:
+        loop.create_task(guarded(a.start_server(), "server"))
     await asyncio.sleep(1.0)
     if config.AGENTVERSE_API_KEY and config.USE_MAILBOX and config.flag("EVORYN_PUBLISH", False):
         store.mark_registered(evo.skill, await evo.register_on_agentverse())
