@@ -772,7 +772,7 @@ class EvoAgent:
         text = msg.text().strip()
         if not text:
             return
-        if sender != config.env("EVORYN_OWNER_ADDRESS"):
+        if not config.is_owner(sender):
             store.emit("", "security", "DIRECT_HIRE_REFUSED", {"to": self.skill, "sender": sender[:24]})
             await ctx.send(sender, text_msg(f"**{self.spec.name}**: {self.spec.tagline}\n\nI'm hired through **EVORYN**, which agrees the price "
                                             "and your consent before any work starts. Ask EVORYN and it will bring me in."))

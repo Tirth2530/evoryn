@@ -102,6 +102,18 @@ def catalog() -> list[dict]:
     return out
 
 
+def _norm_row(r: dict) -> dict:
+    """Rows from older runs or crashed steps may lack display fields; fill them so a receipt can always be written."""
+    r = dict(r or {})
+    r["name"] = r.get("name") or (store.agent(r.get("skill", "")) or {}).get("name", "").replace("EVORYN ", "") or r.get("skill") or r.get("step") or "step"
+    r.setdefault("summary", "")
+    r.setdefault("status", "failed")
+    for k, d in (("claims", {}), ("evidence", []), ("data", {}), ("price", 0), ("amount", 0)):
+        if r.get(k) is None:
+            r[k] = d
+    return r
+
+
 def _sub(v, values: dict):
     if isinstance(v, str):
         return re.sub(r"\{\{(\w+)\}\}", lambda m: str(values.get(m.group(1), m.group(0))), v)
@@ -159,7 +171,7 @@ class EvorynCore(EvoAgent):
     @staticmethod
     def _allow(sender: str) -> bool:
         """Per sender rate limit on new requests (each costs model calls). The operator is not limited."""
-        if sender == config.env("EVORYN_OWNER_ADDRESS"):
+        if config.is_owner(sender):
             return True
         key = f"rate:{sender}:{int(time.time() // 3600)}"
         n = int(store.kv_get(key, 0) or 0)
@@ -232,8 +244,8 @@ class EvorynCore(EvoAgent):
     # ------------------------------------------------------------------ chat entry
 
     async def on_chat(self, ctx: Context, sender: str, msg: ChatMessage):
-        ctx.logger.info(f"chat from {sender}" + ("" if config.env("EVORYN_OWNER_ADDRESS") else
-                                                  "  <- put this in EVORYN_OWNER_ADDRESS if it's you"))
+        ctx.logger.info(f"chat from {sender}" + (" (owner)" if config.is_owner(sender) else
+                                                  "  <- not an owner; add it to EVORYN_OWNER_ADDRESS (comma separated) if it's you"))
         selection = None
         for c in msg.content:
             if isinstance(c, MetadataContent):
@@ -611,6 +623,7 @@ class EvorynCore(EvoAgent):
             return row
 
         async def on_done(step: dict, row: dict):
+            row = _norm_row(row)
             icon = {"verified": "✅", "awaiting_external": "⏳", "blocked": "⛔", "rejected": "❌", "unverified": "❔",
                     "failed": "⚠️", "cancelled": "⏹", "needs_reconciliation": "🔁"}.get(row["status"], "•")
             cl = row.get("claims") or {}
@@ -682,7 +695,7 @@ class EvorynCore(EvoAgent):
 
     async def _finish(self, ctx: Context, sender: str, c: OutcomeContract, done: dict[str, dict]):
         job_id = c.job_id
-        rows = list(done.values())
+        rows = [_norm_row(r) for r in done.values()]
         cl = lambda r: r.get("claims") or {}  # noqa: E731
         verified = [f"{r['name']}: {r['summary'][:150]}" for r in rows if r["status"] == V.VERIFIED.value]
         pending = [f"{r['name']}: {r['summary'][:150]}" for r in rows if r["status"] == V.AWAITING_EXTERNAL.value]

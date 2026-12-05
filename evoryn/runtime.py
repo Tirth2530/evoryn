@@ -108,7 +108,9 @@ class JobRunner:
                     try:
                         row = await step_fn({**step, "_idem": t["idem"]}, ctx_rows)
                     except Exception as e:  # a step crash is a failed step, never a crashed job
-                        row = {"step": sid, "skill": step.get("skill"), "status": "failed", "summary": f"crashed: {e}", "price": 0}
+                        row = {"step": sid, "skill": step.get("skill") or "", "name": step.get("skill") or step.get("capability") or sid,
+                               "status": "failed", "summary": f"crashed: {type(e).__name__}: {e}", "price": 0, "amount": 0,
+                               "claims": {}, "evidence": [], "data": {}}
                 status = row.get("status", "failed")
                 if status not in DONE_STATES:
                     status = "failed"

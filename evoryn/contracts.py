@@ -137,6 +137,10 @@ class Lenient(BaseModel):
         return out
 
 
+OP_ALIASES = {"=": "==", "eq": "==", "equals": "==", "is": "==", "gte": ">=", "≥": ">=", "=>": ">=", "lte": "<=", "≤": "<=", "=<": "<=",
+              "gt": ">", "lt": "<", "ne": "!=", "≠": "!=", "<>": "!="}
+
+
 class Criterion(Lenient):
     """Machine checkable acceptance criterion, evaluated deterministically by the Outcome Judge.
 
@@ -156,6 +160,14 @@ class Criterion(Lenient):
     path: str | None = None
     op: str | None = None
     value: Any = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _ops(cls, data):
+        """Models write '=' or 'gte'; normalize. An operator we don't know stays unknown and the check fails, never crashes."""
+        if isinstance(data, dict) and isinstance(data.get("op"), str):
+            data = {**data, "op": OP_ALIASES.get(data["op"].strip().lower(), data["op"].strip())}
+        return data
 
 
 class PlanStep(Lenient):

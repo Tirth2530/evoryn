@@ -118,3 +118,13 @@ def blocking_problems() -> list[str]:
     """The subset that must stop publishing. A missing owner fails closed (nobody can use the connected accounts),
     so it is reported but does not block: you need to publish once to learn your ASI:One address."""
     return [p for p in production_problems() if not p.startswith(SOFT_PROBLEMS)]
+
+
+def owners() -> set[str]:
+    """EVORYN_OWNER_ADDRESS may list several addresses, comma separated (ASI:One can use a different sender address
+    per chat)."""
+    return {a.strip() for a in env("EVORYN_OWNER_ADDRESS").split(",") if a.strip()}
+
+
+def is_owner(addr: str | None) -> bool:
+    return bool(addr) and addr in owners()

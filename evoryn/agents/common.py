@@ -131,9 +131,8 @@ def caps() -> dict[str, bool]:
 def owner_ok(job_id: str) -> bool:
     """Operator credentials (the configured Gmail/SMTP/IMAP and Twilio accounts) act only for the operator's own
     ASI:One address. Anyone else must connect their own account; we never use one person's inbox for another."""
-    owner = config.env("EVORYN_OWNER_ADDRESS")
     j = store.get_job(job_id) or {}
-    return bool(owner) and j.get("user") == owner
+    return config.is_owner(j.get("user"))
 
 
 def not_owner() -> WorkOutput:

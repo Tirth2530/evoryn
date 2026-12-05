@@ -49,7 +49,7 @@ def check(c: Criterion, data: dict, evidence: list[dict], status: str) -> tuple[
         for e in evidence:
             if (kinds is None or e.get("kind") in kinds) and e.get("check") == EvidenceCheck.CONFIRMED.value:
                 obs = get_path((e.get("detail") or {}).get("observed") or {}, c.path)
-                if c.op in OPS and _num(obs) is not None and _num(c.value) is not None:
+                if (c.op or "") in OPS and _num(obs) is not None and _num(c.value) is not None:
                     if OPS[c.op](_num(obs), _num(c.value)):
                         return True, f"provider says {c.path} = {obs}"
                 elif c.value is None and obs not in (None, ""):
@@ -68,6 +68,8 @@ def check(c: Criterion, data: dict, evidence: list[dict], status: str) -> tuple[
     if c.type == "count":
         n = len(v) if isinstance(v, (list, dict, str)) else 0
         y = _num(c.value) if c.value is not None else 1
+        if (c.op or ">=") not in OPS or y is None:
+            return False, f"unknown comparison {c.op!r}"
         return OPS[c.op or ">="](n, y), f"len({c.path}) = {n} {c.op or '>='} {y:g}"
     if c.type == "text":
         return str(c.value or "").lower() in str(v or "").lower(), f"{c.path} contains {c.value!r}"

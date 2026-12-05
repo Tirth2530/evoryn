@@ -644,6 +644,33 @@ def live_nulls():
 
 check("LIVE null skill / inputs and an unknown criterion type are normalized, not fatal", live_nulls)
 
+
+def live_ops():
+    from evoryn.outcome import judge
+
+    r1 = judge([{"type": "count", "path": "places", "op": "=", "value": 2}], {"places": [1, 2]}, [], "delivered")
+    r2 = judge([{"type": "number", "path": "x", "op": "approximately", "value": 2}], {"x": 2}, [], "delivered")
+    return (r1["passed"] and not r2["passed"], f"'=' passed={r1['passed']}; unknown op passed={r2['passed']} (no crash)")
+
+
+def live_rows():
+    from evoryn.agents.core import _norm_row
+
+    r = _norm_row({"step": "s1", "skill": "", "status": "failed", "summary": "crashed: KeyError"})
+    return (r["name"] == "s1" and r["claims"] == {} and r["evidence"] == [], str({k: r[k] for k in ("name", "claims")}))
+
+
+def live_owners():
+    os.environ["EVORYN_OWNER_ADDRESS"] = "agent1qaaa, agent1qbbb"
+    ok = config.is_owner("agent1qbbb") and config.is_owner("agent1qaaa") and not config.is_owner("agent1qccc") and not config.is_owner("")
+    os.environ["EVORYN_OWNER_ADDRESS"] = "agent1qowner"
+    return ok, "comma separated owners"
+
+
+check("LIVE criterion op '=' (as the model wrote it) works; an unknown op fails the check instead of crashing", live_ops)
+check("LIVE a crashed step still produces a complete receipt row", live_rows)
+check("LIVE several owner addresses (ASI:One used a different sender per chat)", live_owners)
+
 failed = [r for r in RESULTS if not r[1]]
 print(f"\n{len(RESULTS) - len(failed)}/{len(RESULTS)} v5 checks passed")
 sys.exit(1 if failed else 0)
