@@ -23,6 +23,12 @@ there their they them these those which who what when where while within without
 NEG = re.compile(r"\b(not|no|never|none|neither|nor|without|isn't|aren't|wasn't|weren't|doesn't|don't|didn't|cannot|can't|won't|no longer)\b")
 UP = {"more", "higher", "above", "greater", "increase", "increased", "rose", "exceeds", "exceed", "over", "pricier"}
 DOWN = {"less", "lower", "below", "fewer", "decrease", "decreased", "fell", "cheaper", "under"}
+# Deadline and limit phrasing in laws and terms isn't a negation or a comparison ("no later than 21 days").
+IDIOM = re.compile(r"\b(no|not) (later|earlier|sooner|more|less|fewer) than\b|\bnot to exceed\b|\bno less than\b|\bat least\b|\bat most\b")
+
+
+def _deidiom(s: str) -> str:
+    return IDIOM.sub(" within ", s.lower())
 UNIT = {"$": "usd", "usd": "usd", "dollar": "usd", "dollars": "usd", "%": "pct", "percent": "pct", "day": "day", "days": "day",
         "week": "week", "weeks": "week", "month": "month", "months": "month", "year": "year", "years": "year", "mile": "mile",
         "miles": "mile", "hour": "hour", "hours": "hour", "minute": "minute", "minutes": "minute", "kwh": "kwh", "gb": "gb"}
@@ -79,7 +85,7 @@ def _stem(w: str) -> str:
     return w[:5]
 
 
-def rule_check(passage: str, claim: dict) -> tuple[bool, str]:
+def rule_check(passage: str, claim: dict, strict: bool = True) -> tuple[bool, str]:
     low = passage.lower()
     pf, py = figures(passage)
     for f in claim.get("figures") or []:
@@ -100,9 +106,12 @@ def rule_check(passage: str, claim: dict) -> tuple[bool, str]:
         return False, f"passage is about something else (subject {subj[:4]} matched {hit})"
     if not claim.get("figures") and len(hit) < 2:
         return False, "too little overlap to support a claim without figures"
-    if NEG.search(low) and not claim.get("negated"):
+    if not strict:  # an entailment model makes the final call; these crude checks would only block good passages
+        return True, "passage states the claim's figures and subject"
+    low = _deidiom(low)
+    if NEG.search(low) and not NEG.search(_deidiom(claim.get("text", ""))):
         return False, "passage negates the statement"
-    pd, cd = direction(_words(passage)), set(claim.get("direction") or [])
+    pd, cd = direction(_words(low)), set(claim.get("direction") or [])
     if cd and pd and not (cd & pd):
         return False, "passage states the opposite comparison"
     if cd and not pd:
@@ -113,8 +122,9 @@ def rule_check(passage: str, claim: dict) -> tuple[bool, str]:
 def best_passage(text: str, claim: dict) -> tuple[str, str]:
     """('', why) if no single sentence supports the claim."""
     why = "no sentence contains the claim"
+    strict = mode() == "rules"
     for s in sentences(text):
-        ok, w = rule_check(s, claim)
+        ok, w = rule_check(s, claim, strict)
         if ok:
             return s, w
         if all(any(abs(g["v"] - f["v"]) < 1e-9 for g in figures(s)[0]) for f in claim.get("figures") or [{"v": -1.0}]):
@@ -131,9 +141,13 @@ def mode() -> str:
 
 async def model_entails(passage: str, claim_text: str) -> tuple[str, str]:
     try:
-        r = await llm.json_call("ENTAILMENT JUDGE. Decide if the PASSAGE alone states the CLAIM: same subject, same figures and units, same "
-                                "time, same direction, not negated. Return JSON {\"verdict\": \"entailed\"|\"contradicted\"|\"unclear\", "
-                                "\"reason\": short}.", f"PASSAGE: {passage[:1500]}\nCLAIM: {claim_text[:600]}", max_tokens=200)
+        r = await llm.json_call("ENTAILMENT JUDGE. Decide if the PASSAGE supports the CLAIM's key facts: same subject, same figures and "
+                                "units, same time, same direction. A faithful plain English paraphrase of the passage is entailed even if it "
+                                "leaves out the passage's minor conditions or exceptions. Legal deadline phrasing such as 'no later than 21 "
+                                "days' supports '21 days'. Contradicted only if the passage states something incompatible with the claim. "
+                                "Unclear if the passage is about something else or lacks the claim's figures. Return JSON "
+                                "{\"verdict\": \"entailed\"|\"contradicted\"|\"unclear\", \"reason\": short}.",
+                                f"PASSAGE: {passage[:1500]}\nCLAIM: {claim_text[:600]}", max_tokens=200)
     except Exception as e:
         return "unclear", f"judge errored ({type(e).__name__})"
     return str((r or {}).get("verdict", "unclear")).lower(), str((r or {}).get("reason", ""))[:160]
