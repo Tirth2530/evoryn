@@ -90,10 +90,13 @@ async def treasurer_work(wc: WorkContext) -> WorkOutput:
         outcome = await asyncio.wait_for(fut, PAYMENT_TIMEOUT)
     except asyncio.TimeoutError:
         _pending.pop(f"pay:{hold_id}", None)
-        store.transition_payment(hold_id, ("payment_pending",), P.FAILED.value, note="seller never completed the payment protocol")
-        wc.emit("PAYMENT_TIMEOUT", {"hold": hold_id, "payee": payee["skill"]})
-        return WorkOutput(status=V.FAILED.value, summary="Payment protocol timed out; nothing settled", data=_state(hold_id))
+        # only safe to fail if no attempt was made; anything in flight stays for reconciliation
+        if store.transition_payment(hold_id, ("payment_pending",), P.FAILED.value, note="seller never invoiced"):
+            wc.emit("PAYMENT_TIMEOUT", {"hold": hold_id, "payee": payee["skill"]})
+        return WorkOutput(status=V.FAILED.value, summary="Payment protocol timed out", data=_state(hold_id))
     st = _state(hold_id)
+    if st["state"] == "provider_confirmed" and outcome.get("protocol") != "completed":
+        st["note"] = "funds confirmed; seller has not acknowledged yet"
     ev = [Evidence(kind="transaction", ref=st["tx"] or "none", simulated=st["rail"] == "ledger_sim",
                    detail={"rail": st["rail"], "to": payee["manifest"].get("wallet", ""), "amount": amount, "hold": hold_id})]
     wc.emit("PAYMENT_SETTLED" if st["state"].startswith("settled") else "PAYMENT_FAILED",
@@ -105,11 +108,50 @@ async def treasurer_work(wc: WorkContext) -> WorkOutput:
 class TreasurerAgent(EvoAgent):
     """The only BUYER in the AgentPaymentProtocol. Handles RequestPayment / CompletePayment / CancelPayment."""
 
+    @staticmethod
+    def _hold_for_tx(tx: str) -> str:
+        for p in store.payments():
+            if p.get("tx_ref") == tx and tx:
+                return p["task_id"]
+        return ""
+
+    def _rail_fn(self, rail: str, rec, recipient: str):
+        from .. import money, treasury
+        from ..tools import stripe_rail
+
+        async def fet(on_submitted):
+            bal = await chain.balance_fet(str(self.wallet.address()))
+            if 0 <= bal < float(rec.amount_fet) + 0.01:
+                raise treasury.KnownNoTransfer(f"treasury balance {bal} FET")
+
+            def _broadcast():
+                return chain.ledger().send_tokens(recipient, money.to_atto(rec.amount_fet), config.FET_DENOM, self.wallet,
+                                                  memo=f"EVORYN {rec.job_id} {rec.task_id}"[:200])
+
+            try:
+                tx = await asyncio.to_thread(_broadcast)
+            except Exception as e:
+                raise RuntimeError(f"broadcast outcome unknown: {e}") from e
+            on_submitted(tx.tx_hash)
+            await asyncio.to_thread(tx.wait_to_complete, 90)
+            ok, note = await chain.verify_transfer(tx.tx_hash, recipient, rec.amount_fet)
+            return {"tx": tx.tx_hash, "verified": ok, "note": note}
+
+        async def stripe(on_submitted):
+            r = await stripe_rail.pay(rec.task_id, rec.amount_fet, rec.payee, recipient, rec.job_id)
+            on_submitted(r["tx"])
+            ok, note = await stripe_rail.verify(r["tx"], rec.task_id, rec.amount_fet, rec.payee)
+            return {"tx": r["tx"], "verified": ok, "note": f"Stripe TEST charge (no payout to the agent): {note}"}
+
+        return {"fet_testnet": fet, "stripe_test": stripe}[rail]
+
     def _payment_protocol(self) -> Protocol:
         pay = Protocol(spec=payment_protocol_spec, role="buyer")
 
         @pay.on_message(RequestPayment)
         async def _request(ctx: Context, sender: str, msg: RequestPayment):
+            from .. import money, treasury
+
             hold = msg.reference or ""
             rec = store.payment_for_task(hold)
             payee = store.agent(rec.payee) if rec else None
@@ -119,68 +161,72 @@ class TreasurerAgent(EvoAgent):
                 problems.append("no pending settlement for this reference")
             if payee and msg.recipient != payee["manifest"].get("wallet"):
                 problems.append("recipient wallet does not match the registered seller")
-            if not funds or not rec or abs(float(funds.amount) - rec.amount_fet) > 1e-6:
+            if not funds or not rec or not money.eq(funds.amount, rec.amount_fet):
                 problems.append("amount does not match the reserved price")
-            if payee and sender != payee["address"]:
+            if not payee or sender != payee["address"]:
                 problems.append("invoice not sent by the hired agent")
             if problems:
                 await ctx.send(sender, RejectPayment(reason="; ".join(problems)))
-                if rec and rec.state == "payment_pending":
+                if rec and rec.state == "payment_pending" and payee and sender == payee["address"]:
                     store.transition_payment(hold, ("payment_pending",), P.FAILED.value, note="; ".join(problems))
                 store.emit(rec.job_id if rec else "", "treasurer", "INVOICE_REJECTED", {"hold": hold, "problems": problems})
-                _resolve(f"pay:{hold}", {"protocol": "rejected", "problems": problems})
+                if payee and sender == payee["address"]:
+                    _resolve(f"pay:{hold}", {"protocol": "rejected", "problems": problems})
                 return
             bal = await chain.balance_fet(str(self.wallet.address()))
-            rail = chain.pick_rail(bal, rec.amount_fet)
-            tx, verified, note = "", False, ""
-            if rail == "fet_testnet":
-                try:
-                    tx = (await chain.transfer(self.wallet, msg.recipient, rec.amount_fet, f"EVORYN {rec.job_id} {rec.payee}"))["tx"]
-                    verified, note = await chain.verify_transfer(tx, msg.recipient, rec.amount_fet)
-                except Exception as e:
-                    rail, note = "ledger_sim", f"testnet transfer failed ({e}); simulated instead"
-            if rail == "stripe_test":
-                from ..tools import stripe_rail
-
-                try:
-                    r = await stripe_rail.pay(hold, rec.amount_fet, rec.payee, msg.recipient, rec.job_id)
-                    tx = r["tx"]
-                    verified, note = await stripe_rail.verify(tx, hold, rec.amount_fet, rec.payee)
-                    note = f"STRIPE TEST MODE ({r['cents']} cents at demo rate): {note}"
-                except Exception as e:
-                    rail, note = "ledger_sim", f"Stripe test payment failed ({e}); simulated instead"
-            if rail == "ledger_sim":
-                tx = chain.sim_tx(self.address, msg.recipient, rec.amount_fet, hold)
-                note = note or "SIMULATED: treasury wallet has no testnet FET"
-            store.kv_set(f"txhold:{tx}", hold)
-            store.transition_payment(hold, ("payment_pending",), "payment_pending", rail=rail, tx_ref=tx, verified=verified, note=note)
-            store.log_message(rec.job_id, "treasurer", rec.payee, "CommitPayment", {"tx": tx, "rail": rail})
-            method = "stripe_test" if rail == "stripe_test" else "fet_direct"
+            rails = [chain.pick_rail(bal, rec.amount_fet)]
+            if rails[0] == "fet_testnet":
+                rails += ["stripe_test" if chain.pick_rail(-1, rec.amount_fet) == "stripe_test" else "ledger_sim"]
+            if rails[-1] != "ledger_sim":
+                rails.append("ledger_sim")
+            result = {"state": "failed_no_transfer"}
+            for rail in rails:
+                if rail == "ledger_sim":
+                    tx = chain.sim_tx(self.address, msg.recipient, rec.amount_fet, hold)
+                    store.transition_payment(hold, ("payment_pending",), "provider_confirmed", rail="ledger_sim", tx_ref=tx, verified=False,
+                                             note="SIMULATED: no funds moved")
+                    result = {"state": "provider_confirmed", "tx": tx, "rail": rail}
+                    break
+                result = await treasury.execute(hold, rail, self._rail_fn(rail, rec, msg.recipient))
+                result["rail"] = rail
+                if result["state"] != "failed_no_transfer":
+                    break  # confirmed, or UNCERTAIN: never try another rail while money may have moved
+                store.transition_payment(hold, ("failed_no_transfer",), "payment_pending", note=f"{rail} sent nothing; next rail")
+            if result["state"] != "provider_confirmed":
+                store.emit(rec.job_id, "treasurer", "PAYMENT_UNCERTAIN" if result["state"] == "settlement_unknown" else "PAYMENT_FAILED",
+                           {"hold": hold, "state": result["state"], "tx": result.get("tx", "")})
+                _resolve(f"pay:{hold}", {"protocol": result["state"]})
+                return
+            tx = result["tx"]
+            store.log_message(rec.job_id, "treasurer", rec.payee, "CommitPayment", {"tx": tx, "rail": result["rail"]})
+            method = {"stripe_test": "stripe_test"}.get(result["rail"], "fet_direct")
             await ctx.send(sender, CommitPayment(funds=Funds(amount=funds.amount, currency="FET", payment_method=method),
                                                  recipient=msg.recipient, transaction_id=tx, reference=hold,
-                                                 metadata={"rail": rail, "job_id": rec.job_id}))
+                                                 metadata={"rail": result["rail"], "job_id": rec.job_id}))
 
         @pay.on_message(CompletePayment)
         async def _complete(ctx: Context, sender: str, msg: CompletePayment):
-            hold = store.kv_get(f"txhold:{msg.transaction_id}", "")
-            rec = store.payment_for_task(hold)
-            if not rec:
+            from .. import treasury
+
+            hold = store.kv_get(f"txhold:{msg.transaction_id}", "") or self._hold_for_tx(msg.transaction_id)
+            if not hold or not treasury.complete_allowed(hold, sender, msg.transaction_id):
+                store.emit("", "treasurer", "COMPLETE_PAYMENT_IGNORED", {"sender": sender[:20], "tx": (msg.transaction_id or "")[:20]})
                 return
-            if rec.rail == "fet_testnet" and rec.verified_settlement:
-                final = P.SETTLED_ONCHAIN.value
-            elif rec.rail == "stripe_test" and rec.verified_settlement:
-                final = P.SETTLED_TEST.value
-            else:
-                final = P.SETTLED_SIMULATED.value
-            store.transition_payment(hold, ("payment_pending",), final, note=(rec.note + "; seller completed").strip("; "))
+            rec = store.payment_for_task(hold)
+            final = treasury.final_state(rec.rail, rec.verified_settlement or rec.rail == "ledger_sim")
+            if final.startswith("settled"):
+                store.transition_payment(hold, ("provider_confirmed",), final, note=(rec.note + "; seller completed").strip("; "))
             _resolve(f"pay:{hold}", {"protocol": "completed", "seller_ack": True})
 
         @pay.on_message(CancelPayment)
         async def _cancel(ctx: Context, sender: str, msg: CancelPayment):
-            hold = store.kv_get(f"txhold:{msg.transaction_id}", "")
-            if hold:
-                store.transition_payment(hold, ("payment_pending",), P.FAILED.value, note=f"seller cancelled: {msg.reason}")
-                _resolve(f"pay:{hold}", {"protocol": "cancelled", "reason": msg.reason})
+            hold = self._hold_for_tx(msg.transaction_id or "")
+            rec = store.payment_for_task(hold) if hold else None
+            payee = store.agent(rec.payee) if rec else None
+            if hold and payee and payee["address"] == sender:  # money may have moved: dispute, don't mark failed
+                store.transition_payment(hold, ("provider_confirmed",), "disputed", note=f"seller disputes: {msg.reason}")
+                store.emit(rec.job_id, "treasurer", "PAYMENT_DISPUTED", {"hold": hold, "reason": msg.reason})
+                _resolve(f"pay:{hold}", {"protocol": "disputed", "reason": msg.reason})
 
         return pay
 
@@ -203,20 +249,48 @@ PROVIDER_KINDS = {"email_sent", "email_found", "sms_sent", "call_completed", "we
 LOCAL_KINDS = {"document", "computation", "calendar_ics", "test_report"}
 
 
-async def _fetch_ok(url: str) -> tuple[str, str]:
+async def _fetch_page(url: str) -> tuple[str, str, str]:
+    """(state, note, page text). Reachability alone never proves a claim; callers check the text."""
     try:
         async with httpx.AsyncClient(timeout=8, follow_redirects=True, headers={"User-Agent": "Mozilla/5.0 EVORYN-verifier"}) as c:
             r = await c.get(url)
         if r.status_code < 400:
-            return C.CONFIRMED.value, f"fetched (HTTP {r.status_code})"
+            text = re.sub(r"<[^>]+>", " ", r.text[:400_000])
+            return C.CONFIRMED.value, f"fetched (HTTP {r.status_code})", re.sub(r"\s+", " ", text)
         if r.status_code in {401, 403, 429}:
-            return C.UNCONFIRMED.value, f"exists but blocked automated fetch (HTTP {r.status_code})"
-        return C.FAILED.value, f"HTTP {r.status_code}"
+            return C.UNCONFIRMED.value, f"exists but blocked automated fetch (HTTP {r.status_code})", ""
+        return C.FAILED.value, f"HTTP {r.status_code}", ""
     except Exception as e:
-        return C.UNCONFIRMED.value, f"could not fetch ({type(e).__name__})"
+        return C.UNCONFIRMED.value, f"could not fetch ({type(e).__name__})", ""
 
 
-async def _check(e: dict) -> tuple[str, str]:
+async def _fetch_ok(url: str) -> tuple[str, str]:
+    st, note, _ = await _fetch_page(url)
+    return st, note
+
+
+def sms_state(status: str | None) -> str:
+    """queued/sent only mean Twilio accepted it; only 'delivered' (or 'received') confirms delivery."""
+    if status in {"delivered", "received", "read"}:
+        return C.CONFIRMED.value
+    if status in {"failed", "undelivered", "canceled"}:
+        return C.FAILED.value
+    return C.UNCONFIRMED.value
+
+
+RECEIPT_KINDS = {"email_sent", "email_found", "sms_sent", "call_completed", "transaction", "booking_confirmed"}
+
+
+async def _check(e: dict, job_id: str = "") -> tuple[str, str]:
+    state, note = await _check_one(e)
+    if state == C.CONFIRMED.value and e.get("kind") in RECEIPT_KINDS and job_id:
+        other = store.evidence_bind(f"{e.get('kind')}:{e.get('ref')}", job_id)
+        if other:  # one provider receipt can't prove two different jobs
+            return C.FAILED.value, f"receipt already used as proof for {other}"
+    return state, note
+
+
+async def _check_one(e: dict) -> tuple[str, str]:
     """Return (EvidenceCheck, note). Fail closed: anything we can't independently read back is UNCONFIRMED."""
     kind, ref, d = e.get("kind"), str(e.get("ref", "")), e.get("detail", {}) or {}
     caps = config.capabilities()
@@ -247,9 +321,19 @@ async def _check(e: dict) -> tuple[str, str]:
 
             m = await twilio_tools.get_message(ref)
             st = m.get("status")
-            if st in {"failed", "undelivered", "canceled"}:
-                return C.FAILED.value, f"Twilio status: {st}"
-            return C.CONFIRMED.value, f"Twilio status: {st}"
+            e.setdefault("detail", {})["observed"] = {"status": st, "to": m.get("to")}
+            return sms_state(st), f"Twilio status: {st}"
+        if kind == "booking_confirmed":
+            from ..tools import calcom
+
+            b = await calcom.get_booking(ref)
+            e.setdefault("detail", {})["observed"] = {"status": b.get("status"), "start": b.get("start"), "uid": b.get("uid"),
+                                                      "attendee": (b.get("attendees") or [{}])[0].get("email")}
+            if b.get("status") in {"accepted", "ACCEPTED"}:
+                return C.CONFIRMED.value, f"Cal.com booking {b.get('uid')} accepted for {b.get('start')}"
+            if b.get("status") in {"cancelled", "rejected", "CANCELLED", "REJECTED"}:
+                return C.FAILED.value, f"Cal.com booking {b.get('status')}"
+            return C.UNCONFIRMED.value, f"Cal.com booking status {b.get('status')}"
         if kind == "call_completed":
             from ..tools import twilio_tools
 
@@ -259,7 +343,15 @@ async def _check(e: dict) -> tuple[str, str]:
         if kind == "web_citation":
             if not ref.startswith("http"):
                 return C.FAILED.value, "not a URL"
-            return await _fetch_ok(ref)
+            state, note, text = await _fetch_page(ref)
+            terms = [str(t) for t in (d.get("claim_terms") or []) if str(t).strip()]
+            if state != C.CONFIRMED.value or not terms:
+                return state, note + ("" if terms else "; reachability only (no claim terms to check)")
+            low = text.lower()
+            hit = [t for t in terms if t.lower() in low]
+            if hit:
+                return C.CONFIRMED.value, f"page supports the claim (mentions {', '.join(hit[:3])})"
+            return C.UNCONFIRMED.value, f"page loads but doesn't mention {', '.join(terms[:3])}"
         if kind == "osm_place":
             if "openstreetmap.org/" not in ref:
                 return C.FAILED.value, "not an OpenStreetMap object"
@@ -313,7 +405,7 @@ async def verifier_work(wc: WorkContext) -> WorkOutput:
     if status not in {V.DELIVERED.value, V.AWAITING_EXTERNAL.value}:
         return WorkOutput(summary="Nothing to verify (task did not deliver)",
                           data={"provider_confirmed": False, "any_failed": False, "evidence": evidence, "notes": []})
-    checks = await asyncio.gather(*[_check(e) for e in evidence])
+    checks = await asyncio.gather(*[_check(e, wc.job_id) for e in evidence])
     notes = []
     for e, (state, note) in zip(evidence, checks):
         e["check"], e["verified_note"], e["verified"] = state, note, state == C.CONFIRMED.value

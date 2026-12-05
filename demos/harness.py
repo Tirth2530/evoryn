@@ -68,13 +68,19 @@ web_tools.email_breaches = fake_breaches
 web_tools.nearby = fake_nearby
 
 
-async def fake_fetch_ok(url: str):
+PAGES = {"repairpal": "RepairPal: brake pads and rotors replacement in San Jose costs between $350 and $650, about $480 on average.",
+         "kbb": "KBB brake repair cost guide: typical $480 for pads and rotors.",
+         "courts.ca.gov": "Landlords must return the security deposit within 21 days (Civil Code 1950.5)."}
+
+
+async def fake_fetch_page(url: str):
     if "invalid" in url:
-        return "failed", "DNS lookup failed (fabricated source)"
-    return "confirmed", "fetched (HTTP 200, offline fake)"
+        return "failed", "DNS lookup failed (fabricated source)", ""
+    text = next((v for k, v in PAGES.items() if k in url), "generic page")
+    return "confirmed", "fetched (HTTP 200, offline fake page)", text
 
 
-infra._fetch_ok = fake_fetch_ok
+infra._fetch_page = fake_fetch_page
 
 
 async def fake_web_search(query: str, instructions: str = ""):
@@ -196,6 +202,7 @@ AGENTS = company.build()
 CORE = AGENTS[0]
 user = Agent(name="asi1-user-sim", seed="evoryn-demo-user")
 USER2 = Agent(name="asi1-user-two", seed="evoryn-demo-user-2")
+os.environ["EVORYN_OWNER_ADDRESS"] = user.address  # the operator: only they may use the connected email/phone accounts
 proto = Protocol(spec=chat_protocol_spec)
 LOG: list[str] = []
 INBOX: asyncio.Queue | None = None

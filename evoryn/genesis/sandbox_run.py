@@ -70,11 +70,28 @@ print(json.dumps(out, default=str))
 
 
 class WeakIsolation(RuntimeError):
-    """No real isolation backend is available; refusing to execute generated code."""
+    """No real isolation backend is available (or an unknown one was forced); refusing to execute generated code."""
 
 
 _BACKEND: str | None = None
-MAC_PROFILE = "(version 1)(allow default)(deny network*)(deny file-write*)(allow file-write* (literal \"/dev/null\"))"
+KNOWN = {"docker", "unshare", "sandbox-exec", "weak"}
+MAX_OUTPUT = 1_000_000
+_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+
+def _private_dirs() -> list[str]:
+    from .. import config
+
+    dirs = ["/home", "/root", "/tmp", "/var", "/mnt", "/srv", "/media", "/run", "/dev/shm", "/opt", _ROOT, str(config.DATA_DIR),
+            os.path.expanduser("~")]
+    return [d for d in dict.fromkeys(dirs) if d and os.path.isdir(d)]
+
+
+def _mac_profile() -> str:
+    from .. import config
+
+    denies = "".join(f'(deny file-read* (subpath "{d}"))' for d in {os.path.expanduser("~"), _ROOT, str(config.DATA_DIR)})
+    return f'(version 1)(allow default)(deny network*)(deny file-write*)(allow file-write* (literal "/dev/null")){denies}'
 
 
 def _works(cmd: list[str]) -> bool:
@@ -85,19 +102,21 @@ def _works(cmd: list[str]) -> bool:
 
 
 def backend() -> str:
-    """Strongest available isolation: docker > unshare (Linux namespaces) > sandbox-exec (macOS) > weak."""
+    """Strongest available isolation: docker > unshare (namespaces + private filesystem view) > sandbox-exec > weak."""
     global _BACKEND
     if _BACKEND:
         return _BACKEND
     forced = os.getenv("EVORYN_SANDBOX", "").strip()
     if forced:
+        if forced not in KNOWN:
+            raise WeakIsolation(f"unknown sandbox backend {forced!r}")
         _BACKEND = forced
         return forced
     if shutil.which("docker") and _works(["docker", "info"]):
         _BACKEND = "docker"
-    elif shutil.which("unshare") and _works(["unshare", "-r", "-n", "-p", "-f", "--mount-proc", sys.executable, "-c", "pass"]):
+    elif shutil.which("unshare") and _works(_unshare_prefix() + [sys.executable, "-c", "pass"]):
         _BACKEND = "unshare"
-    elif shutil.which("sandbox-exec") and _works(["sandbox-exec", "-p", MAC_PROFILE, sys.executable, "-c", "pass"]):
+    elif shutil.which("sandbox-exec") and _works(["sandbox-exec", "-p", _mac_profile(), sys.executable, "-c", "pass"]):
         _BACKEND = "sandbox-exec"
     else:
         _BACKEND = "weak"
@@ -108,18 +127,35 @@ def is_strong() -> bool:
     return backend() != "weak"
 
 
+def _unshare_prefix() -> list[str]:
+    # new user, network, pid and MOUNT namespaces; then hide every private directory behind an empty tmpfs
+    masks = " ".join(f"mount -t tmpfs -o size=16m tmpfs '{d}' 2>/dev/null;" for d in _private_dirs())
+    return ["unshare", "-r", "-n", "-p", "-f", "-m", "--mount-proc", "sh", "-c", f'{masks} cd /; exec "$0" "$@"']
+
+
 def _command(script_args: list[str]) -> list[str]:
     b = backend()
     if b == "docker":
         image = os.getenv("EVORYN_SANDBOX_IMAGE", "python:3.12-slim")
-        return ["docker", "run", "--rm", "-i", "--network", "none", "--read-only", "--memory", "256m", "--cpus", "1",
-                "--pids-limit", "64", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--user", "65534:65534",
+        return ["docker", "run", "--rm", "-i", "--network", "none", "--read-only", "--tmpfs", "/tmp:rw,size=64m", "--memory", "256m",
+                "--cpus", "1", "--pids-limit", "64", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--user", "65534:65534",
                 image, "python", "-I", "-S", *script_args]
     if b == "unshare":
-        return ["unshare", "-r", "-n", "-p", "-f", "--mount-proc", sys.executable, "-I", "-S", *script_args]
+        return _unshare_prefix() + [sys.executable, "-I", "-S", *script_args]
     if b == "sandbox-exec":
-        return ["sandbox-exec", "-p", MAC_PROFILE, sys.executable, "-I", "-S", *script_args]
+        return ["sandbox-exec", "-p", _mac_profile(), sys.executable, "-I", "-S", *script_args]
     return [sys.executable, "-I", "-S", *script_args]
+
+
+def _limits():
+    try:
+        import resource
+
+        resource.setrlimit(resource.RLIMIT_CPU, (10, 10))
+        resource.setrlimit(resource.RLIMIT_AS, (768 * 1024 * 1024, 768 * 1024 * 1024))
+        resource.setrlimit(resource.RLIMIT_FSIZE, (10 * 1024 * 1024, 10 * 1024 * 1024))
+    except Exception:
+        pass
 
 
 def _guard_backend():
@@ -128,11 +164,18 @@ def _guard_backend():
                             "only for local development")
 
 
+def _run(args: list[str], stdin: str | None, timeout: int) -> subprocess.CompletedProcess:
+    p = subprocess.run(_command(args), input=stdin, capture_output=True, text=True, timeout=timeout,
+                       env={"PATH": "/usr/bin:/bin", "PYTHONHASHSEED": "0"}, cwd="/", preexec_fn=_limits)
+    p.stdout = (p.stdout or "")[:MAX_OUTPUT]
+    p.stderr = (p.stderr or "")[:20_000]
+    return p
+
+
 def run_raw(code: str, timeout: int = 15) -> subprocess.CompletedProcess:
     """Execute arbitrary code under the isolation backend (used by isolation tests; no AST gate)."""
     _guard_backend()
-    return subprocess.run(_command(["-c", code]), capture_output=True, text=True, timeout=timeout,
-                          env={"PATH": "/usr/bin:/bin"}, cwd="/tmp")
+    return _run(["-c", code], None, timeout)
 
 
 def run_code(code: str, inputs: list[dict], timeout: int = 20) -> list[dict]:
@@ -140,11 +183,9 @@ def run_code(code: str, inputs: list[dict], timeout: int = 20) -> list[dict]:
     if problems:
         raise UnsafeCode("; ".join(problems))
     _guard_backend()
-    env = {"PATH": "/usr/bin:/bin", "PYTHONHASHSEED": "0"}
     t0 = time.time()
     try:
-        proc = subprocess.run(_command(["-c", HARNESS]), input=json.dumps({"code": code, "inputs": inputs}),
-                              capture_output=True, text=True, timeout=timeout, env=env, cwd="/tmp")
+        proc = _run(["-c", HARNESS], json.dumps({"code": code, "inputs": inputs}), timeout)
     except subprocess.TimeoutExpired:
         return [{"ok": False, "error": "timeout"} for _ in inputs]
     elapsed = time.time() - t0

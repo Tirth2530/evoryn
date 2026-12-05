@@ -10,13 +10,15 @@ import json
 import re
 from datetime import datetime, timedelta
 
-from .. import config, llm
+from .. import config, llm, store
 from ..base import AgentSpec, WorkContext, WorkOutput
 from ..contracts import Evidence, TaskStatus
 from ..tools import doc_tools, sandbox, web_tools
-from ..runtime import deterministic_message_id, external_once
+from ..runtime import email_message_id, external_once
 from .common import (
     approved,
+    not_owner,
+    owner_ok,
     caps,
     citations_to_evidence,
     needs_approval,
@@ -114,7 +116,7 @@ async def voyager_work(wc: WorkContext) -> WorkOutput:
     found_msg = None
     text = p.get("itinerary_text") or ""
     evidence: list[Evidence] = []
-    if not text and caps()["email_read"]:
+    if not text and caps()["email_read"] and owner_ok(wc.job_id):
         from ..tools import email_tools
 
         for q in [p.get("airline") or "", "flight confirmation", "itinerary", "boarding"]:
@@ -185,7 +187,7 @@ async def chronos_work(wc: WorkContext) -> WorkOutput:
     ev = [Evidence(kind="calendar_ics", ref=path, detail={"uid": uid, "start": start.isoformat()})]
     sent = None
     to = p.get("attendee_email")
-    if to and caps()["email_send"] and approved(wc.job_id, to):
+    if to and caps()["email_send"] and owner_ok(wc.job_id) and approved(wc.job_id, to):
         from ..tools import email_tools
 
         sent = await external_once(wc.idem, f"invite:{to}", lambda: email_tools.send_email(to, f"Calendar: {p['title']}", f"{p['title']}\n{start:%a %b %d, %I:%M %p}\n\n{p.get('description') or ''}\n\nOpen the attached invite to add it.",
@@ -213,6 +215,8 @@ async def courier_work(wc: WorkContext) -> WorkOutput:
     if not to:
         return WorkOutput(status=V.BLOCKED.value, summary="No recipient given, so nothing was sent.")
     channel = (p.get("channel") or ("email" if "@" in str(to) else "sms")).lower()
+    if not owner_ok(wc.job_id):
+        return not_owner()
     if not approved(wc.job_id, str(to)):
         return needs_approval(str(to), f"send {channel}")
     body = p.get("body")
@@ -224,7 +228,8 @@ async def courier_work(wc: WorkContext) -> WorkOutput:
             return not_configured("SMS", "TWILIO_*")
         from ..tools import twilio_tools
 
-        r = await external_once(wc.idem, f"sms:{to}", lambda: twilio_tools.send_sms(str(to), body))
+        r = await external_once(wc.idem, f"sms:{to}", lambda: twilio_tools.send_sms(str(to), body),
+                                guard=lambda: approved(wc.job_id, str(to)) and not store.kv_get(f"cancel:{wc.job_id}"))
         return WorkOutput(status=V.DELIVERED.value, summary=f"Text sent to {to}.", data={"sid": r["sid"], "body": body},
                           evidence=[Evidence(kind="sms_sent", ref=r["sid"], detail={"to": to})])
     if not caps()["email_send"]:
@@ -232,14 +237,15 @@ async def courier_work(wc: WorkContext) -> WorkOutput:
     from ..tools import email_tools
 
     subject = p.get("subject") or (await llm.text_call("Write a 6 to 9 word email subject. No quotes.", body))[:120]
-    mid = deterministic_message_id(f"{wc.idem}-{abs(hash(str(to))) % 10**6}")
+    mid = email_message_id(wc.idem, str(to))
 
     async def _reconcile():
         if caps()["email_read"] and await email_tools.find_sent(mid):
             return {"message_id": mid, "to": to, "subject": subject, "refused": {}}
         return None
 
-    r = await external_once(wc.idem, f"email:{to}", lambda: email_tools.send_email(str(to), subject, body, message_id=mid), _reconcile)
+    r = await external_once(wc.idem, f"email:{to}", lambda: email_tools.send_email(str(to), subject, body, message_id=mid), _reconcile,
+                            guard=lambda: approved(wc.job_id, str(to)) and not store.kv_get(f"cancel:{wc.job_id}"))
     return WorkOutput(status=V.AWAITING_EXTERNAL.value if wc.inputs.get("expects_reply") else V.DELIVERED.value,
                       summary=f"Email sent to {to}: \"{subject}\"" + (" Waiting for their reply." if wc.inputs.get("expects_reply") else ""),
                       data={"message_id": r["message_id"], "subject": subject, "body": body},
@@ -263,6 +269,8 @@ async def caller_work(wc: WorkContext) -> WorkOutput:
     to = p.get("to_phone")
     if not to:
         return WorkOutput(status=V.BLOCKED.value, summary="No phone number to call.")
+    if not owner_ok(wc.job_id):
+        return not_owner()
     if not approved(wc.job_id, str(to)):
         return needs_approval(str(to), "place a phone call")
     if not caps()["voice"]:
@@ -276,7 +284,8 @@ async def caller_work(wc: WorkContext) -> WorkOutput:
     who = p.get("on_behalf_of") or "my client"
     intro = (f"Hi, this is EVORYN, an AI assistant calling on behalf of {who}. This call is recorded so I can pass your answers on. "
              f"I'm calling about {p.get('purpose') or wc.task.goal}. After each beep, please answer.")
-    call = await external_once(wc.idem, f"call:{to}", lambda: twilio_tools.place_call(str(to), intro, qs))
+    call = await external_once(wc.idem, f"call:{to}", lambda: twilio_tools.place_call(str(to), intro, qs),
+                               guard=lambda: approved(wc.job_id, str(to)) and not store.kv_get(f"cancel:{wc.job_id}"))
     ev = [Evidence(kind="call_completed", ref=call["sid"], detail={"to": to, "status": call["status"], "recordings": [r["sid"] for r in call["recordings"]]})]
     if call["status"] != "completed":
         return WorkOutput(status=V.AWAITING_EXTERNAL.value, summary=f"Called {to} but the call ended as '{call['status']}'. I'll mark it as waiting.",
@@ -359,8 +368,8 @@ async def scholar_work(wc: WorkContext) -> WorkOutput:
     if not caps()["web_search"]:
         return not_configured("Web search", "OPENAI_API_KEY")
     r = await llm.web_search(q, "Answer concisely with concrete facts, numbers and rules. Prefer official sources.")
-    ev = citations_to_evidence(r["citations"])
-    status = V.DELIVERED.value if ev else V.DELIVERED.value
+    ev = citations_to_evidence(r["citations"], answer=r["answer"])
+    status = V.DELIVERED.value
     return WorkOutput(status=status, summary=r["answer"][:700] + ("" if ev else " (no sources returned)"),
                       data={"answer": r["answer"], "citations": r["citations"]}, evidence=ev)
 
@@ -477,7 +486,7 @@ async def pricescout_work(wc: WorkContext) -> WorkOutput:
     if quoted and isinstance(typ, (int, float)) and typ > 0:
         pct = round((quoted - typ) / typ * 100)
         verdict = f"Your ${quoted:,.0f} quote is {abs(pct)}% {'above' if pct > 0 else 'below'} the typical ${typ:,.0f}."
-    ev = citations_to_evidence(r["citations"]) + ([Evidence(kind="computation", ref=f"pct_vs_typical={pct}", detail={"quoted": quoted, "typical": typ})] if pct is not None else [])
+    ev = citations_to_evidence(r["citations"], answer=r["answer"]) + ([Evidence(kind="computation", ref=f"pct_vs_typical={pct}", detail={"quoted": quoted, "typical": typ})] if pct is not None else [])
     s = f"Fair range for {svc}: ${band.get('low_usd', '?')} to ${band.get('high_usd', '?')}, typical ${band.get('typical_usd', '?')}. {verdict}"
     return WorkOutput(status=V.DELIVERED.value, summary=s, data={"band": band, "quoted": quoted, "pct_vs_typical": pct}, evidence=ev)
 
@@ -655,6 +664,8 @@ CRITERIA = {
     "advocate": [_ev("document", d="letter saved"), {"type": "count", "path": "citations", "op": ">=", "value": 1, "description": "letter cites sources"}],
     "ledgerly": [_ev("computation", d="totals recomputed"), {"type": "count", "path": "items", "op": ">=", "value": 1, "description": "line items parsed"}],
 }
+REQUIRES_PROVIDER = {"courier", "caller"}  # their work IS the external action
 for _s in SPECIALISTS:
     _s.capability_tags = TAGS.get(_s.skill, [])
     _s.criteria = CRITERIA.get(_s.skill, [])
+    _s.requires_provider = _s.skill in REQUIRES_PROVIDER

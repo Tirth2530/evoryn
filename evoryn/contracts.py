@@ -125,7 +125,7 @@ class Criterion(BaseModel):
     type=status:   task status in `value` (list)
     """
 
-    type: Literal["evidence", "field", "number", "count", "text", "status"]
+    type: Literal["evidence", "field", "number", "count", "text", "status", "receipt"]
     description: str = ""
     kind: str | None = None
     states: list[str] | None = None
@@ -240,6 +240,7 @@ class TaskRequest(Model):
     budget_fet: float = 0.0
     hirer: str = ""
     depth: int = 0  # recursion guard: subcontract depth
+    grant: str = ""  # signed capability grant (evoryn.grants); required on every hop
 
 
 class TaskResult(Model):

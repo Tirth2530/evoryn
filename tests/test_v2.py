@@ -75,7 +75,7 @@ async def runtime_tests():
     ok("R1 committed side effects are never repeated", sends.count("a") == 1 and sends.count("b") == 1, str(sends))
     ok("R1 'a' was not re-executed on resume", list(starts).count("a") == 1)
     # intent recorded but no result: refuse to repeat
-    store.kv_set("ext:zzz:call:+1", {"state": "intent", "at": 0})
+    store.effect_claim("zzz:call:+1", "a-crashed-process")  # intent recorded by an earlier attempt that died
     try:
         await external_once("zzz", "call:+1", _send)
         ok("ambiguous side effect is not repeated", False)

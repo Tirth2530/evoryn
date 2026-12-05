@@ -56,6 +56,8 @@ CREATE TABLE IF NOT EXISTS versions (
   skill TEXT, version INTEGER, archetype TEXT, status TEXT, score TEXT, code_sha TEXT, parent INTEGER, created REAL,
   PRIMARY KEY (skill, version)
 );
+CREATE TABLE IF NOT EXISTS effects (key TEXT PRIMARY KEY, state TEXT, owner TEXT, result TEXT, at REAL);
+CREATE TABLE IF NOT EXISTS evidence_use (ref TEXT PRIMARY KEY, job_id TEXT, at REAL);
 CREATE TABLE IF NOT EXISTS messages (
   id INTEGER PRIMARY KEY AUTOINCREMENT, job_id TEXT, sender TEXT, receiver TEXT, kind TEXT, detail TEXT, at REAL
 );
@@ -177,7 +179,8 @@ def job_spend(job_id: str) -> dict[str, float]:
     return out
 
 
-COMMITTED_STATES = ("reserved", "settled_onchain", "settled_test", "settled_simulated", "payment_pending")
+COMMITTED_STATES = ("reserved", "payment_pending", "submitting", "submitted", "settlement_unknown", "provider_confirmed",
+                    "manual_reconciliation", "settled_onchain", "settled_test", "settled_simulated")
 
 
 def reserve_atomic(job_id: str, hold_id: str, payer: str, payee: str, amount: float, cap: float,
@@ -188,9 +191,11 @@ def reserve_atomic(job_id: str, hold_id: str, payer: str, payee: str, amount: fl
         c = conn()
         c.execute("BEGIN IMMEDIATE")
         try:
-            if c.execute("SELECT 1 FROM payments WHERE task_id=?", (hold_id,)).fetchone():
+            prev = c.execute("SELECT job_id, payee, amount FROM payments WHERE task_id=?", (hold_id,)).fetchone()
+            if prev:
                 c.execute("COMMIT")
-                return True, "already reserved"
+                same = prev["job_id"] == job_id and prev["payee"] == payee and abs(float(prev["amount"]) - amount) < 1e-9
+                return (True, "already reserved") if same else (False, "hold id already used with different terms")
             q = ",".join("?" * len(COMMITTED_STATES))
             committed = c.execute(f"SELECT COALESCE(SUM(amount),0) FROM payments WHERE job_id=? AND state IN ({q})",
                                   (job_id, *COMMITTED_STATES)).fetchone()[0]
@@ -447,3 +452,39 @@ def kv_get(k: str, default: Any = None) -> Any:
 
 def kv_set(k: str, v: Any) -> None:
     _x("INSERT INTO kv(k,v) VALUES (?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (k, dumps(v)))
+
+
+
+# --------------------------------------------------------------------------- exactly once side effects (atomic claims)
+
+
+def effect_claim(key: str, owner: str) -> bool:
+    """Atomically claim a side effect key. True only for the single caller that inserted it (any process)."""
+    with _lock:
+        cur = conn().execute("INSERT OR IGNORE INTO effects(key,state,owner,result,at) VALUES (?,?,?,?,?)",
+                             (key, "intent", owner, "{}", time.time()))
+        return cur.rowcount == 1
+
+
+def effect_get(key: str) -> dict | None:
+    rows = _q("SELECT * FROM effects WHERE key=?", (key,))
+    if not rows:
+        return None
+    r = dict(rows[0])
+    r["result"] = json.loads(r["result"] or "{}")
+    return r
+
+
+def effect_set(key: str, state: str, result: dict | None = None) -> None:
+    _x("UPDATE effects SET state=?, result=?, at=? WHERE key=?", (state, dumps(result or {}), time.time(), key))
+
+
+def evidence_bind(ref: str, job_id: str) -> str | None:
+    """Bind a provider receipt to a job. Returns the other job id if the receipt already proved something else."""
+    with _lock:
+        c = conn()
+        cur = c.execute("INSERT OR IGNORE INTO evidence_use(ref,job_id,at) VALUES (?,?,?)", (ref, job_id, time.time()))
+        if cur.rowcount == 1:
+            return None
+        row = c.execute("SELECT job_id FROM evidence_use WHERE ref=?", (ref,)).fetchone()
+        return None if row["job_id"] == job_id else row["job_id"]

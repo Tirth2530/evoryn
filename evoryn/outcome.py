@@ -44,6 +44,19 @@ def check(c: Criterion, data: dict, evidence: list[dict], status: str) -> tuple[
         kinds = set((c.kind or "").split("|")) if c.kind else None
         n = sum(1 for e in evidence if (kinds is None or e.get("kind") in kinds) and e.get("check") in states)
         return n >= c.min, f"{n} {c.kind or 'evidence'} with check in {states} (need {c.min})"
+    if c.type == "receipt":  # value must come from a provider readback, never from the agent's own output
+        kinds = set((c.kind or "").split("|")) if c.kind else None
+        for e in evidence:
+            if (kinds is None or e.get("kind") in kinds) and e.get("check") == EvidenceCheck.CONFIRMED.value:
+                obs = get_path((e.get("detail") or {}).get("observed") or {}, c.path)
+                if c.op in OPS and _num(obs) is not None and _num(c.value) is not None:
+                    if OPS[c.op](_num(obs), _num(c.value)):
+                        return True, f"provider says {c.path} = {obs}"
+                elif c.value is None and obs not in (None, ""):
+                    return True, f"provider says {c.path} = {obs}"
+                elif c.value is not None and str(obs).lower() == str(c.value).lower():
+                    return True, f"provider says {c.path} = {obs}"
+        return False, f"no confirmed {c.kind} receipt with {c.path} = {c.value}"
     v = get_path(data, c.path)
     if c.type == "field":
         return v not in (None, "", [], {}), f"{c.path} = {str(v)[:60]!r}"

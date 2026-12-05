@@ -50,7 +50,14 @@ async def params(wc: WorkContext, schema: dict[str, str], hint: str = "") -> dic
 def approved(job_id: str, target: str) -> bool:
     """Code layer permission check. A destination is contactable only if the user approved it for this job
     (the outcome contract card lists every destination). Prompts cannot grant this."""
+    from .. import grants
+
     allowed = store.kv_get(f"approved:{job_id}", []) or []
+    g = grants.CURRENT.get()
+    if g is not None:  # the signed grant is authoritative: the destination must be in it too
+        if g.get("job") != job_id:
+            return False
+        allowed = [a for a in allowed if a in g.get("targets", []) or "*" in g.get("targets", [])] if "*" not in allowed else g.get("targets", [])
     t = (target or "").lower().strip()
     if not t:
         return False
@@ -84,8 +91,20 @@ def sub_evidence(res) -> list[dict]:
     return loads(res.evidence_json, []) or []
 
 
-def citations_to_evidence(citations: list[dict], limit: int = 6) -> list[Evidence]:
-    return [Evidence(kind="web_citation", ref=c["url"], detail={"title": c.get("title", "")}) for c in citations[:limit]]
+def claim_terms(text: str, limit: int = 6) -> list[str]:
+    """Distinctive figures from an answer (prices, statute numbers, day counts) the cited page should contain."""
+    nums = re.findall(r"\$?\d[\d,]*(?:\.\d+)?", text or "")
+    out = []
+    for n in nums:
+        n = n.replace("$", "").replace(",", "")
+        if len(n.replace(".", "")) >= 2 and n not in out:
+            out.append(n)
+    return out[:limit]
+
+
+def citations_to_evidence(citations: list[dict], limit: int = 6, answer: str = "") -> list[Evidence]:
+    terms = claim_terms(answer)
+    return [Evidence(kind="web_citation", ref=c["url"], detail={"title": c.get("title", ""), "claim_terms": terms}) for c in citations[:limit]]
 
 
 def user_of(job_id: str) -> str:
@@ -95,3 +114,18 @@ def user_of(job_id: str) -> str:
 
 def caps() -> dict[str, bool]:
     return config.capabilities()
+
+
+def owner_ok(job_id: str) -> bool:
+    """Operator credentials (the configured Gmail/SMTP/IMAP and Twilio accounts) act only for the operator's own
+    ASI:One address. Anyone else must connect their own account; we never use one person's inbox for another."""
+    owner = config.env("EVORYN_OWNER_ADDRESS")
+    j = store.get_job(job_id) or {}
+    return bool(owner) and j.get("user") == owner
+
+
+def not_owner() -> WorkOutput:
+    return WorkOutput(status=TaskStatus.BLOCKED.value,
+                      summary="That needs an account connection. The connected email/phone accounts belong to the operator, so I "
+                              "won't use them for anyone else. Nothing was sent or read.",
+                      data={"missing_integration": "per-user account"})

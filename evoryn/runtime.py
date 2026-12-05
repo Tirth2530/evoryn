@@ -9,16 +9,53 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import os
 import time
+import uuid
 from typing import Awaitable, Callable
 
 from . import store
 from .contracts import dumps
 
 DONE_STATES = {"verified", "outcome_verified", "awaiting_external", "blocked", "rejected", "failed", "cancelled",
-               "capability_gap", "delivered", "needs_reconciliation"}
+               "capability_gap", "delivered", "needs_reconciliation", "unverified"}
 
 StepFn = Callable[[dict, dict[str, dict]], Awaitable[dict]]
+SATISFIED = {"verified"}  # a dependent runs only when every prerequisite's OUTCOME is verified
+
+
+class PlanInvalid(ValueError):
+    pass
+
+
+def validate_plan(plan: list[dict]) -> None:
+    """Unique ids, every dependency exists, no cycles. Invalid graphs are refused, never 'repaired'."""
+    ids = [s.get("step_id") for s in plan]
+    if any(not i for i in ids):
+        raise PlanInvalid("every step needs a step_id")
+    dup = {i for i in ids if ids.count(i) > 1}
+    if dup:
+        raise PlanInvalid(f"duplicate step ids: {sorted(dup)}")
+    known = set(ids)
+    for s in plan:
+        missing = [d for d in s.get("depends_on") or [] if d not in known]
+        if missing:
+            raise PlanInvalid(f"step {s['step_id']} depends on unknown steps {missing}")
+    indeg = {i: 0 for i in ids}
+    for s in plan:
+        indeg[s["step_id"]] = len(set(s.get("depends_on") or []))
+    queue = [i for i, d in indeg.items() if d == 0]
+    seen = 0
+    while queue:
+        cur = queue.pop()
+        seen += 1
+        for s in plan:
+            if cur in (s.get("depends_on") or []):
+                indeg[s["step_id"]] -= 1
+                if indeg[s["step_id"]] == 0:
+                    queue.append(s["step_id"])
+    if seen != len(ids):
+        raise PlanInvalid("dependency cycle")
 
 
 def idem_key(job_id: str, step: dict) -> str:
@@ -47,17 +84,22 @@ class JobRunner:
 
     async def run(self, step_fn: StepFn, on_done: Callable[[dict, dict], Awaitable[None]] | None = None,
                   cancelled: Callable[[], bool] | None = None) -> dict[str, dict]:
+        validate_plan([t["step"] for t in store.tasks(self.job_id)])
         done, pending = self.state()
         if done:
             store.emit(self.job_id, "runtime", "JOB_RESUMED" if pending else "JOB_REPLAYED",
                        {"done": sorted(done), "pending": sorted(pending)})
         steps = {sid: t["step"] for sid, t in pending.items()}
-        all_ids = set(steps) | set(done)
 
         async def one(sid: str) -> None:
             step = steps[sid]
+            unmet = [d for d in step.get("depends_on", []) if done.get(d, {}).get("status") not in
+                     (SATISFIED | ({"awaiting_external"} if step.get("allow_pending") else set()))]
             async with self.sem:
-                if cancelled and cancelled():
+                if unmet:
+                    row = {"step": sid, "skill": step.get("skill"), "status": "blocked", "price": 0,
+                           "summary": f"Not started: prerequisite {', '.join(unmet)} did not reach a verified outcome"}
+                elif cancelled and cancelled():
                     row = {"step": sid, "skill": step.get("skill"), "status": "cancelled", "summary": "Cancelled before it started", "price": 0}
                 else:
                     t = next(x for x in store.tasks(self.job_id) if x["step_id"] == sid)
@@ -76,11 +118,9 @@ class JobRunner:
                 await on_done(step, row)
 
         while steps:
-            ready = [sid for sid, st in steps.items()
-                     if all(d in done or d not in all_ids for d in st.get("depends_on", []))]
-            if not ready:  # cycle or dangling dependency: run the rest rather than deadlock
-                ready = list(steps)
-                store.emit(self.job_id, "runtime", "DEPENDENCY_CYCLE_BROKEN", {"steps": ready})
+            ready = [sid for sid, st in steps.items() if all(d in done for d in st.get("depends_on", []))]
+            if not ready:  # unreachable after validate_plan; refuse rather than run out of order
+                raise PlanInvalid(f"unschedulable steps {sorted(steps)}")
             await asyncio.gather(*[one(sid) for sid in ready])
             for sid in ready:
                 steps.pop(sid, None)
@@ -94,31 +134,59 @@ class NeedsReconciliation(RuntimeError):
     """An earlier attempt recorded intent but no provider reference. We will not repeat the action."""
 
 
+class ConsentRevoked(RuntimeError):
+    """Consent was withdrawn (or the destination is no longer approved) before this side effect started."""
+
+
+_OWNER = f"{os.getpid()}-{uuid.uuid4().hex[:8]}"
+_inflight: dict[str, asyncio.Event] = {}
+
+
 async def external_once(idem: str, action: str, fn: Callable[[], Awaitable[dict]],
-                        reconcile: Callable[[], Awaitable[dict | None]] | None = None) -> dict:
-    """Run a side effect at most once per idempotency key.
+                        reconcile: Callable[[], Awaitable[dict | None]] | None = None,
+                        guard: Callable[[], bool] | None = None) -> dict:
+    """Run a side effect at most once per (idempotency key, action), across coroutines AND processes.
 
-    intent -> provider call -> done(ref). If a previous attempt crashed between intent and done we try
-    `reconcile` (e.g. look the deterministic Message-ID up in the Sent folder); if that can't prove what
-    happened we raise NeedsReconciliation instead of acting again.
+    1. guard(): consent / approval re-checked right before acting.
+    2. Atomic claim (INSERT OR IGNORE on the effects table): exactly one caller wins.
+    3. Winner: intent -> provider call -> done(result) | unknown (exception after the call may have happened).
+    4. Losers: same process waits for the winner's result; anything else (another process, or a crashed earlier
+       attempt) tries `reconcile` (e.g. deterministic Message-ID lookup in the Sent folder) and otherwise raises
+       NeedsReconciliation instead of acting again.
     """
-    key = f"ext:{idem}:{action}"
-    rec = store.kv_get(key)
-    if rec and rec.get("state") == "done":
+    key = f"{idem}:{action}"
+    if guard is not None and not guard():
+        raise ConsentRevoked(f"{action}: consent revoked or destination not approved")
+    if store.effect_claim(key, _OWNER):
+        ev = _inflight[key] = asyncio.Event()
+        try:
+            result = await fn()
+        except Exception as e:
+            store.effect_set(key, "unknown", {"error": f"{type(e).__name__}: {str(e)[:200]}"})
+            raise
+        finally:
+            ev.set()
+            _inflight.pop(key, None)
+        store.effect_set(key, "done", result)
+        return result
+    if key in _inflight:  # same process, someone else is doing it right now
+        await _inflight[key].wait()
+    rec = store.effect_get(key) or {}
+    if rec.get("state") == "done":
         return {**rec["result"], "_replayed": True}
-    if rec and rec.get("state") == "intent":
-        if reconcile:
-            found = await reconcile()
-            if found:
-                store.kv_set(key, {"state": "done", "result": found, "at": time.time()})
-                return {**found, "_reconciled": True}
-        raise NeedsReconciliation(f"{action} may already have happened (intent recorded {time.ctime(rec['at'])}); not repeating it")
-    store.kv_set(key, {"state": "intent", "at": time.time()})
-    result = await fn()
-    store.kv_set(key, {"state": "done", "result": result, "at": time.time()})
-    return result
+    if reconcile:
+        found = await reconcile()
+        if found:
+            store.effect_set(key, "done", found)
+            return {**found, "_reconciled": True}
+    raise NeedsReconciliation(f"{action} may already have happened (state {rec.get('state')}); not repeating it")
 
 
-def deterministic_message_id(idem: str) -> str:
-    return f"<evoryn-{idem}@evoryn.agent>"
+def email_message_id(idem: str, to: str) -> str:
+    """Deterministic across processes and restarts (SHA-256, never Python's randomized hash())."""
+    h = hashlib.sha256(f"{idem}|{to.strip().lower()}".encode()).hexdigest()[:32]
+    return f"<evoryn-{h}@evoryn.agent>"
 
+
+def deterministic_message_id(idem: str) -> str:  # v2 name, kept for compatibility
+    return f"<evoryn-{hashlib.sha256(idem.encode()).hexdigest()[:32]}@evoryn.agent>"

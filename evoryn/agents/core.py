@@ -30,7 +30,7 @@ from uagents_core.contrib.protocols.chat.cards import (
 )
 from uagents_core.contrib.protocols.payment import CancelPayment, CommitPayment, CompletePayment, Funds, RequestPayment
 
-from .. import cards, config, llm, memory, store
+from .. import cards, config, grants, llm, memory, store
 from ..base import AgentSpec, EvoAgent, WorkContext, WorkOutput, text_msg
 from ..contracts import JobStatus, OutcomeContract, TaskStatus, dumps, loads, new_id
 from ..outcome import judge
@@ -260,6 +260,7 @@ class EvorynCore(EvoAgent):
         store.emit(job_id, "evoryn", "GOAL_RECEIVED", {"text": text[:500], "origin": origin})
         await ctx.send(sender, text_msg("Got it. Drafting an outcome contract and checking who can do it…"))
         tags = sorted({t for a in catalog() for t in (a["tags"] or [])})
+        grants.root(sender, job_id, self.address, [], 0.0)  # planning authority: may consult Guardian, may not spend or contact
         raw = await llm.json_call(PLANNER_SYSTEM, f"Catalog:\n{json.dumps(catalog())}\nMarket capability tags: {tags}\n"
                                                   f"Connected integrations: {json.dumps(config.capabilities())}\n"
                                                   f"User's saved context: {json.dumps(memory.context_for(sender))}\n"
@@ -358,6 +359,7 @@ class EvorynCore(EvoAgent):
             sess.setdefault("details", {}).update(values)
             c.plan = [type(s)(**_sub(s.model_dump(), sess["details"])) for s in c.plan]
             c.missing_info = still
+            grants.root(sender, job_id, self.address, [], 0.0)
             review = await self.call(ctx, "guardian", "review contract", {"contract": c.model_dump(), "user_text": sess.get("user_text", ""),
                                                                            "details": sess.get("details", {}), "standing": store.standing(sender)}, job_id)
             rd = loads(review.data_json, {}) or {}
@@ -418,6 +420,7 @@ class EvorynCore(EvoAgent):
         store.kv_set(f"budget:{job_id}", c.budget_fet)
         store.kv_set(f"approved:{job_id}", sorted(set(sess.get("targets", [])) | set(store.standing(sender))))
         store.kv_set(f"jobsess:{job_id}", {"user_text": sess.get("user_text", ""), "details": sess.get("details", {})})
+        grants.root(sender, job_id, self.address, store.kv_get(f"approved:{job_id}") or [], c.budget_fet)  # the user's yes, as a signed grant
         c.status = JobStatus.RUNNING
         store.save_job(job_id, sender, c.status.value, c.model_dump())
         store.emit(job_id, "evoryn", "CONTRACT_APPROVED", {"budget": c.budget_fet, "approved_targets": store.kv_get(f"approved:{job_id}")})
@@ -597,6 +600,7 @@ class EvorynCore(EvoAgent):
                     job_id = f"monitor_{c['commitment_id']}_{int(time.time())}"
                     store.save_job(job_id, c["user"], "running", {"outcome": f"Monitor check: {c['goal'][:120]}", "budget_fet": 2})
                     store.kv_set(f"budget:{job_id}", 2.0)
+                    grants.root(c["user"], job_id, self.address, [], 2.0)
                     res = await self.hire(ctx, c["monitor_skill"], f"monitor: {c['goal']}", c.get("monitor_inputs") or {}, job_id)
                     verdict = judge(c.get("condition") or [], loads(res.data_json, {}) or {}, loads(res.evidence_json, []) or [], res.status)
                     store.save_job(job_id, c["user"], "verified_complete" if res.status == V.VERIFIED.value else res.status, {"outcome": c["goal"][:120]})

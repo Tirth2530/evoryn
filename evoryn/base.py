@@ -43,7 +43,7 @@ from uagents_core.contrib.protocols.payment import (
     payment_protocol_spec,
 )
 
-from . import config, store
+from . import config, grants, store
 from .contracts import (
     CallForProposals,
     Claims,
@@ -75,6 +75,19 @@ HIRE_TIMEOUT = 300
 BID_WINDOW = 4.0
 INFRA = {"treasurer", "verifier", "watchdog", "guardian"}
 
+def payment_decision(executed: bool, outcome_ok: bool, provider_confirmed: bool, requires_provider: bool, failed: bool) -> str:
+    """pay: verified outcome (and provider confirmation where the work IS an external action).
+    hold: the outcome depends on a provider event that isn't confirmed yet (awaiting, not rejected).
+    release: anything else."""
+    if not executed or failed or not outcome_ok:
+        return "release"
+    if requires_provider and not provider_confirmed:
+        return "hold"
+    return "pay"
+
+
+_expect: dict[str, str] = {}  # reply key -> address we expect the reply from
+
 # Futures resolved by message handlers. Replies always land on the hiring agent's own handler, which runs in
 # the hirer's process, so this works across processes too.
 _pending: dict[str, asyncio.Future] = {}
@@ -96,7 +109,11 @@ def _future(key: str) -> asyncio.Future:
     return fut
 
 
-def _resolve(key: str, value: Any) -> None:
+def _resolve(key: str, value: Any, sender: str | None = None) -> None:
+    if sender is not None and _expect.get(key) not in (None, sender):
+        store.emit("", "security", "SPOOFED_REPLY_IGNORED", {"key": key[:40], "sender": sender[:20]})
+        return
+    _expect.pop(key, None)
     fut = _pending.pop(key, None)
     if fut and not fut.done():
         fut.set_result(value)
@@ -191,6 +208,7 @@ class AgentSpec:
     capability_tags: list[str] = field(default_factory=list)  # what this agent bids on in the market
     criteria: list[dict] = field(default_factory=list)  # evidence requirements applied to every task it sells
     surge: float = 0.25  # price multiplier per concurrent task (load based pricing)
+    requires_provider: bool = False  # the work IS an external action: paid only with provider confirmation
     archetype: str = "specialist"
 
 
@@ -264,6 +282,7 @@ class EvoAgent:
                 "tagline": s.tagline, "capabilities": s.capabilities, "tools": s.tools, "price_fet": s.price_fet,
                 "subcontracts": s.subcontracts, "generated": s.generated, "infra": s.infra, "real": s.real,
                 "sandbox": s.sandbox, "capability_tags": s.capability_tags, "criteria": s.criteria, "archetype": s.archetype,
+                "requires_provider": s.requires_provider,
                 "wallet": str(self.agent.wallet.address()) if hasattr(self, "agent") else ""}
 
     async def _on_startup(self, ctx: Context):
@@ -320,12 +339,25 @@ class EvoAgent:
 
         @work.on_message(TaskRequest, replies={TaskResult})
         async def _task(ctx: Context, sender: str, req: TaskRequest):
-            result = await self.perform(ctx, req)
+            ok, why, g = grants.verify(req.grant, job_id=req.job_id, skill=self.skill, sender=sender)
+            if ok and not grants.consume(req.grant, req.task_id):
+                ok, why = False, "grant already used (replay)"
+            if not ok:
+                store.emit(req.job_id if ok else "", "security", "UNAUTHORIZED_REQUEST",
+                           {"to": self.skill, "sender": sender[:24], "why": why})
+                await ctx.send(sender, TaskResult(task_id=req.task_id, job_id=req.job_id, skill=self.skill, status=TaskStatus.BLOCKED.value,
+                                                  summary=f"Refused: {why}. No work done."))
+                return
+            token = grants.CURRENT.set(g)
+            try:
+                result = await self.perform(ctx, req)
+            finally:
+                grants.CURRENT.reset(token)
             await ctx.send(sender, result)
 
         @work.on_message(TaskResult)
         async def _result(ctx: Context, sender: str, res: TaskResult):
-            _resolve(res.task_id, res)
+            _resolve(res.task_id, res, sender)
 
         @work.on_message(CallForProposals, replies={ProposalMsg})
         async def _cfp(ctx: Context, sender: str, cfp: CallForProposals):
@@ -333,10 +365,14 @@ class EvoAgent:
 
         @work.on_message(ProposalMsg)
         async def _proposal(ctx: Context, sender: str, p: ProposalMsg):
-            _resolve(f"cfp:{p.cfp_id}:{p.skill}", p)
+            _resolve(f"cfp:{p.cfp_id}:{p.skill}", p, sender)
 
         @work.on_message(SettlementDue)
         async def _due(ctx: Context, sender: str, due: SettlementDue):
+            tr = store.agent("treasurer")
+            if not tr or sender != tr["address"]:
+                store.emit(due.job_id, "security", "SPOOFED_SETTLEMENT_IGNORED", {"to": self.skill, "sender": sender[:24]})
+                return
             # seller side of AgentPaymentProtocol: invoice the Treasurer for the verified task
             store.log_message(due.job_id, self.skill, "treasurer", "RequestPayment", {"amount": due.amount_fet, "hold": due.hold_id})
             await ctx.send(sender, RequestPayment(
@@ -351,7 +387,7 @@ class EvoAgent:
 
         @work.on_message(HealthPong)
         async def _pong(ctx: Context, sender: str, p: HealthPong):
-            _resolve("ping:" + p.nonce, p)
+            _resolve("ping:" + p.nonce, p, sender)
 
         self.agent.include(chat, publish_manifest=True)
         self.agent.include(work, publish_manifest=True)
@@ -365,6 +401,10 @@ class EvoAgent:
         async def _commit(ctx: Context, sender: str, msg: CommitPayment):
             if not (msg.reference or "").startswith("hold_"):
                 return await self.on_external_commit(ctx, sender, msg)
+            tr = store.agent("treasurer")
+            if not tr or sender != tr["address"]:
+                await ctx.send(sender, CancelPayment(transaction_id=msg.transaction_id, reason="not my buyer"))
+                return
             rail = (msg.metadata or {}).get("rail", "")
             job = str((msg.metadata or {}).get("job_id", ""))
             amount = float(msg.funds.amount)
@@ -427,6 +467,7 @@ class EvoAgent:
         futs = {}
         for a in cands:
             futs[a["skill"]] = _future(f"cfp:{cfp.cfp_id}:{a['skill']}")
+            _expect[f"cfp:{cfp.cfp_id}:{a['skill']}"] = a["address"]
             store.log_message(job_id, self.skill, a["skill"], "CallForProposals", {"capability": capability})
             await ctx.send(a["address"], cfp)
         done, _ = await asyncio.wait(list(futs.values()), timeout=BID_WINDOW)
@@ -488,6 +529,17 @@ class EvoAgent:
                           price_fet=self.spec.price_fet, seller_wallet=str(self.wallet.address()),
                           subcontract_cost_fet=wc.subcontract_cost)
 
+    def authority(self, job_id: str) -> dict | None:
+        """The grant this agent is acting under: the one it was hired with, or the job's root grant if it is the
+        job's orchestrator. Without authority an agent can't hire anyone."""
+        g = grants.CURRENT.get()
+        if g and g.get("job") == job_id:
+            return g
+        r = grants.root_for(job_id)
+        if r and r.get("hirer") == self.address:
+            return r
+        return None
+
     async def call(self, ctx: Context, skill: str, goal: str, inputs: dict, job_id: str, depth: int = 0,
                    timeout: int = HIRE_TIMEOUT) -> TaskResult:
         """Raw delegation: send TaskRequest over the work protocol and await the TaskResult."""
@@ -495,10 +547,19 @@ class EvoAgent:
         if not target:
             return TaskResult(task_id=new_id("task"), job_id=job_id, skill=skill, status=TaskStatus.CAPABILITY_GAP.value,
                               summary=f"No agent with skill '{skill}' is registered")
+        auth = self.authority(job_id)
+        if not auth:
+            return TaskResult(task_id=new_id("task"), job_id=job_id, skill=skill, status=TaskStatus.BLOCKED.value,
+                              summary="No authority for this job (no grant)")
+        try:
+            token = grants.child(auth, skill=skill, hirer=self.address, targets=[] if skill in INFRA else None)
+        except grants.GrantError as e:
+            return TaskResult(task_id=new_id("task"), job_id=job_id, skill=skill, status=TaskStatus.BLOCKED.value, summary=f"Grant refused: {e}")
         task_id = new_id("task")
         fut = _future(task_id)
+        _expect[task_id] = target["address"]
         req = TaskRequest(task_id=task_id, job_id=job_id, skill=skill, goal=goal, inputs_json=dumps(inputs),
-                          hirer=self.address, depth=depth)
+                          hirer=self.address, depth=depth, grant=token)
         if skill not in INFRA:
             store.emit(job_id, self.skill, "TASK_OFFER", {"to": skill, "goal": goal[:200]}, task_id=task_id)
         store.log_message(job_id, self.skill, skill, "TaskRequest", {"goal": goal[:120]})
@@ -566,14 +627,18 @@ class EvoAgent:
                         notes=vdata.get("notes", [])[:6])
         evidence_failed = bool(vdata.get("any_failed"))
 
-        # 3. money follows the outcome: pay only verified outcomes, release everything else
-        pay = executed and claims.outcome_verified and not evidence_failed
-        op = "settle" if pay else "release"
+        # 3. money follows the outcome: pay only verified outcomes; action steps also need provider confirmation
+        requires_provider = bool(seller["manifest"].get("requires_provider"))
+        decision = payment_decision(executed, claims.outcome_verified, claims.provider_confirmed, requires_provider, evidence_failed)
+        op = "settle" if decision == "pay" else "release"
         settle = await self.call(ctx, "treasurer", op, {"op": op, "hold_id": hold_id, "task_id": result.task_id,
                                                          "payee_skill": result.skill, "amount": price, "payer_skill": self.skill},
                                  job_id, depth, timeout=180)
         sdata = loads(settle.data_json, {}) or {}
         claims.payment = sdata.get("state", PaymentState.RELEASED.value if op == "release" else PaymentState.FAILED.value)
+        if decision == "hold":
+            claims.payment = "held_awaiting_provider"
+            claims.notes.append("outcome depends on a provider confirmation that hasn't arrived")
 
         # 4. reputation from judged outcomes only (never from the agent's own status)
         if executed or result.status == TaskStatus.FAILED.value:
@@ -582,6 +647,8 @@ class EvoAgent:
         if result.status in {TaskStatus.DELIVERED.value, TaskStatus.AWAITING_EXTERNAL.value}:
             if evidence_failed:
                 result.status = TaskStatus.REJECTED.value
+            elif decision == "hold":
+                result.status = TaskStatus.AWAITING_EXTERNAL.value
             elif claims.outcome_verified:
                 result.status = TaskStatus.VERIFIED.value if result.status == TaskStatus.DELIVERED.value else TaskStatus.AWAITING_EXTERNAL.value
             else:
@@ -591,7 +658,7 @@ class EvoAgent:
                      "_payment": sdata})
         result.data_json = dumps(data)
         result.price_fet = price if claims.payment in {PaymentState.SETTLED_ONCHAIN.value, PaymentState.SETTLED_TEST.value,
-                                                       PaymentState.SETTLED_SIMULATED.value} else 0.0
+                                                       PaymentState.SETTLED_SIMULATED.value, "provider_confirmed"} else 0.0
         store.emit(job_id, self.skill, "HIRE_CLOSED", {"skill": result.skill, "status": result.status, "claims": claims.model_dump(),
                                                       "paid": result.price_fet, "parent": parent_task}, task_id=result.task_id)
         return result
@@ -620,7 +687,12 @@ class EvoAgent:
         await ctx.send(sender, text_msg(f"**{self.spec.name}** on it. {self.spec.tagline}"))
         req = TaskRequest(task_id=new_id("task"), job_id=job_id, skill=self.skill, goal=text,
                           inputs_json=dumps({"request": text}), hirer=sender)
-        res = await self.perform(ctx, req)
+        root = grants.root(sender, job_id, self.address, [], self.spec.price_fet * 4)  # direct hires may not contact anyone
+        tok = grants.CURRENT.set(root)
+        try:
+            res = await self.perform(ctx, req)
+        finally:
+            grants.CURRENT.reset(tok)
         ev = loads(res.evidence_json, []) or []
         proof = "\n".join(f"- `{e['kind']}` {e['ref']}{' (sandbox)' if e.get('simulated') else ''}" for e in ev[:8])
         reply = f"{res.summary}\n\n" + (f"**Proof**\n{proof}\n\n" if proof else "") + \
