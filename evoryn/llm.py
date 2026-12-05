@@ -1,0 +1,125 @@
+"""Reasoning engine gateway. OpenAI by default, ASI:One (OpenAI compatible) when LLM_PROVIDER=asi1.
+
+The LLM is never the state store, the payment authority or the verifier. It proposes; code decides.
+"""
+from __future__ import annotations
+
+import json
+import re
+from typing import Any
+
+from . import config
+
+
+class LLMUnavailable(RuntimeError):
+    pass
+
+
+_client = None
+_openai = None
+
+
+def _clients():
+    global _client, _openai
+    if _client is not None:
+        return _client, _openai
+    try:
+        from openai import AsyncOpenAI
+    except ImportError as e:  # pragma: no cover
+        raise LLMUnavailable("openai package missing") from e
+    if config.OPENAI_API_KEY:
+        _openai = AsyncOpenAI(api_key=config.OPENAI_API_KEY)
+    if config.LLM_PROVIDER == "asi1" and config.ASI1_API_KEY:
+        _client = AsyncOpenAI(api_key=config.ASI1_API_KEY, base_url="https://api.asi1.ai/v1")
+    else:
+        _client = _openai
+    if _client is None:
+        raise LLMUnavailable("No LLM key configured (OPENAI_API_KEY or ASI1_API_KEY)")
+    return _client, _openai
+
+
+def _model() -> str:
+    return config.ASI1_MODEL if config.LLM_PROVIDER == "asi1" and config.ASI1_API_KEY else config.OPENAI_MODEL
+
+
+def _extract_json(text: str) -> Any:
+    text = text.strip()
+    m = re.search(r"```(?:json)?\s*(.*?)```", text, re.S)
+    if m:
+        text = m.group(1)
+    start = min([i for i in (text.find("{"), text.find("[")) if i >= 0], default=0)
+    return json.loads(text[start:])
+
+
+async def json_call(system: str, user: str, temperature: float = 0.2, max_tokens: int = 2500) -> Any:
+    client, _ = _clients()
+    kwargs: dict[str, Any] = dict(
+        model=_model(),
+        messages=[{"role": "system", "content": system + "\nRespond with valid JSON only."},
+                  {"role": "user", "content": user}],
+        temperature=temperature,
+        max_tokens=max_tokens,
+    )
+    if config.LLM_PROVIDER != "asi1":
+        kwargs["response_format"] = {"type": "json_object"}
+    resp = await client.chat.completions.create(**kwargs)
+    return _extract_json(resp.choices[0].message.content or "{}")
+
+
+async def text_call(system: str, user: str, temperature: float = 0.4, max_tokens: int = 1200) -> str:
+    client, _ = _clients()
+    resp = await client.chat.completions.create(
+        model=_model(),
+        messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
+        temperature=temperature,
+        max_tokens=max_tokens,
+    )
+    return (resp.choices[0].message.content or "").strip()
+
+
+async def web_search(query: str, instructions: str = "") -> dict:
+    """Live web search through the OpenAI Responses API. Returns answer text and real citations."""
+    _, oa = _clients()
+    if oa is None:
+        raise LLMUnavailable("web search needs OPENAI_API_KEY")
+    last_err: Exception | None = None
+    for tool in ("web_search", "web_search_preview"):
+        try:
+            resp = await oa.responses.create(
+                model=config.OPENAI_SEARCH_MODEL,
+                tools=[{"type": tool}],
+                input=(instructions + "\n\n" if instructions else "") + query,
+            )
+            break
+        except Exception as e:  # older accounts only have the preview tool name
+            last_err = e
+            resp = None
+    if resp is None:
+        raise LLMUnavailable(f"web search failed: {last_err}")
+    answer = getattr(resp, "output_text", "") or ""
+    citations: list[dict] = []
+    seen = set()
+    for item in getattr(resp, "output", []) or []:
+        for c in getattr(item, "content", []) or []:
+            for a in getattr(c, "annotations", []) or []:
+                url = getattr(a, "url", None)
+                if url and url not in seen:
+                    seen.add(url)
+                    citations.append({"url": url, "title": getattr(a, "title", "") or url})
+    return {"answer": answer, "citations": citations}
+
+
+async def transcribe(audio: bytes, filename: str = "call.wav") -> str:
+    _, oa = _clients()
+    if oa is None:
+        raise LLMUnavailable("transcription needs OPENAI_API_KEY")
+    resp = await oa.audio.transcriptions.create(model="whisper-1", file=(filename, audio))
+    return resp.text
+
+
+def available() -> bool:
+    try:
+        _clients()
+        return True
+    except LLMUnavailable:
+        return False

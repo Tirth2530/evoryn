@@ -1,0 +1,9 @@
+uagents==0.26.1
+uagents-core>=0.4.12
+openai>=1.40
+httpx>=0.27
+pypdf>=4.0
+fastapi>=0.110
+uvicorn>=0.29
+python-dotenv>=1.0
+cosmpy>=0.9
